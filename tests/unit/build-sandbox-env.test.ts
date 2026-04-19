@@ -14,76 +14,80 @@ const baseCfg: DaytonaPluginConfig["daytona"] = {
   sync: { extraIgnore: [], forceSync: [] },
 };
 
+const baseProxy = {
+  llmProxyUrl: "https://llm.proxy",
+  adminToken: "bearer-tok",
+  caCertPath: "/tmp/opencode-daytona-ca.pem",
+};
+
 describe("adaptor/buildSandboxEnv", () => {
   it("sets OPENCODE_EXPERIMENTAL_WORKSPACES and OPENCODE_WORKSPACE_ID", () => {
     const env = buildSandboxEnv({
       workspaceId: "wk-1",
       config: baseCfg,
-      proxy: {
-        llmProxyUrl: "https://llm.proxy/",
-        secretsProxyUrl: "https://secrets.proxy/",
-        caCertPath: "/usr/local/share/ca-certificates/opencode-proxy.crt",
-      },
+      proxy: baseProxy,
     });
     expect(env.OPENCODE_EXPERIMENTAL_WORKSPACES).toBe("true");
     expect(env.OPENCODE_WORKSPACE_ID).toBe("wk-1");
   });
 
-  it("inserts placeholder provider keys (NEVER the real ones)", () => {
+  it("routes HTTPS_PROXY + HTTP_PROXY at the in-workspace Rust proxy", () => {
     const env = buildSandboxEnv({
       workspaceId: "wk-1",
       config: baseCfg,
-      proxy: {
-        llmProxyUrl: "https://llm.proxy/",
-        secretsProxyUrl: "https://secrets.proxy/",
-        caCertPath: "/usr/local/share/ca-certificates/opencode-proxy.crt",
-      },
+      proxy: baseProxy,
     });
-    expect(env.ANTHROPIC_API_KEY).toBeDefined();
+    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:9339");
+    expect(env.HTTP_PROXY).toBe("http://127.0.0.1:9339");
+    expect(env.NO_PROXY).toContain("127.0.0.1");
+  });
+
+  it("allows overriding the local proxy port", () => {
+    const env = buildSandboxEnv({
+      workspaceId: "wk-1",
+      config: baseCfg,
+      proxy: baseProxy,
+      localProxyPort: 12345,
+    });
+    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:12345");
+  });
+
+  it("provider keys are the adminToken, never the real key", () => {
+    const env = buildSandboxEnv({
+      workspaceId: "wk-1",
+      config: baseCfg,
+      proxy: baseProxy,
+    });
+    expect(env.ANTHROPIC_API_KEY).toBe("bearer-tok");
     expect(env.ANTHROPIC_API_KEY).not.toBe("real-anthropic");
-    expect(env.OPENAI_API_KEY).toBeDefined();
+    expect(env.OPENAI_API_KEY).toBe("bearer-tok");
     expect(env.OPENAI_API_KEY).not.toBe("real-openai");
   });
 
-  it("points provider base URLs at the LLM proxy", () => {
+  it("points ANTHROPIC_BASE_URL / OPENAI_BASE_URL at the shared LLM proxy", () => {
     const env = buildSandboxEnv({
       workspaceId: "wk-1",
       config: baseCfg,
-      proxy: {
-        llmProxyUrl: "https://llm.proxy/",
-        secretsProxyUrl: "https://secrets.proxy/",
-        caCertPath: "/usr/local/share/ca-certificates/opencode-proxy.crt",
-      },
+      proxy: baseProxy,
     });
-    expect(env.ANTHROPIC_BASE_URL).toBe("https://llm.proxy/anthropic");
-    expect(env.OPENAI_BASE_URL).toBe("https://llm.proxy/openai");
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://llm.proxy/llm-proxy/anthropic");
+    expect(env.OPENAI_BASE_URL).toBe("https://llm.proxy/llm-proxy/openai");
   });
 
-  it("configures HTTPS_PROXY and NODE_EXTRA_CA_CERTS for the secrets MITM proxy", () => {
+  it("points NODE_EXTRA_CA_CERTS at the uploaded CA path", () => {
     const env = buildSandboxEnv({
       workspaceId: "wk-1",
       config: baseCfg,
-      proxy: {
-        llmProxyUrl: "https://llm.proxy/",
-        secretsProxyUrl: "https://secrets.proxy/",
-        caCertPath: "/usr/local/share/ca-certificates/opencode-proxy.crt",
-      },
+      proxy: baseProxy,
     });
-    expect(env.HTTPS_PROXY).toBe("https://secrets.proxy/");
-    expect(env.NODE_EXTRA_CA_CERTS).toBe(
-      "/usr/local/share/ca-certificates/opencode-proxy.crt",
-    );
+    expect(env.NODE_EXTRA_CA_CERTS).toBe("/tmp/opencode-daytona-ca.pem");
   });
 
   it("does NOT include OPENCODE_AUTH_CONTENT (would leak host auth)", () => {
     const env = buildSandboxEnv({
       workspaceId: "wk-1",
       config: baseCfg,
-      proxy: {
-        llmProxyUrl: "https://llm.proxy/",
-        secretsProxyUrl: "https://secrets.proxy/",
-        caCertPath: "/usr/local/share/ca-certificates/opencode-proxy.crt",
-      },
+      proxy: baseProxy,
     });
     expect(env.OPENCODE_AUTH_CONTENT).toBeUndefined();
   });

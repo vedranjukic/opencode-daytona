@@ -9,16 +9,23 @@
  */
 
 import type { Plugin } from "@opencode-ai/plugin";
-import { createDaytonaAdaptor } from "./adaptor.js";
-import { loadConfig, type DaytonaPluginConfig } from "./config.js";
-import { DaytonaSandboxProvider } from "./providers/daytona.js";
+import type { DaytonaPluginConfig } from "./config.js";
 
-export { createDaytonaAdaptor } from "./adaptor.js";
-export { loadConfig } from "./config.js";
+// NOTE: all non-type imports happen *inside* the plugin function via
+// dynamic `await import(...)`. Opencode ships as a Bun-compiled binary,
+// and Bun's ESM linker wraps statically-imported bindings from this
+// module through a live-binding proxy that silently mangles classes
+// ("Cannot call a class constructor X without |new|") and destructured
+// argument objects ("undefined is not an object evaluating opts.config").
+// Deferring via dynamic import returns a fresh module namespace object
+// that isn't subject to that wrapper.
 export type { DaytonaPluginConfig } from "./config.js";
-export { DaytonaSandboxProvider } from "./providers/daytona.js";
 
 const plugin: Plugin = async (input, options) => {
+  const { loadConfig } = await import("./config.js");
+  const { createDaytonaAdaptor } = await import("./adaptor.js");
+  const { DaytonaSandboxProvider } = await import("./providers/daytona.js");
+
   const raw = resolveConfigInput(options);
   const cfg: DaytonaPluginConfig = raw ? loadConfig(raw) : stubConfig();
 
@@ -63,7 +70,10 @@ function stubConfig(): DaytonaPluginConfig {
   return {
     daytona: {
       api: { key: "__unset__", url: "https://app.daytona.io/api" },
-      workspace: { snapshot: "opencode-default:latest" },
+      workspace: {
+        snapshot: "opencode-default:latest",
+        root: "/home/daytona/workspace",
+      },
       proxy: {
         sandboxName: "opencode-proxy-shared",
         snapshot: "opencode-proxy:latest",

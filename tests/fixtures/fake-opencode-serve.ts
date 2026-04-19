@@ -2,7 +2,8 @@
  * Minimal HTTP server that pretends to be `opencode serve` inside a sandbox.
  *
  * Supports:
- *  - GET  /app          -> 200 "ok"         (health route used by workspace-init)
+ *  - GET  /app          -> 200 "ok"         (legacy health route, kept for existing tests)
+ *  - GET  /config       -> 200 "{}"          (health route used by workspace-init)
  *  - GET  /echo/:id     -> echoes back path + headers (used by forwarder tests)
  *  - GET  /sse          -> Server-Sent-Events stream
  *  - WS   /ws           -> echoes frames back
@@ -38,6 +39,12 @@ export async function startFakeOpenCodeServe(): Promise<FakeOpenCodeServe> {
     if (url.pathname === "/app") {
       res.writeHead(200, { "content-type": "text/plain" });
       res.end("ok");
+      return;
+    }
+
+    if (url.pathname === "/config") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
       return;
     }
 

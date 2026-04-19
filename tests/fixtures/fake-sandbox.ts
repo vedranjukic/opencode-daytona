@@ -37,6 +37,8 @@ export interface FakeSandboxSnapshot {
   serve: FakeOpenCodeServe;
   /** Commands executed via createSession/executeSessionCommand. */
   sessionLog: Array<{ session: string; command: string; async?: boolean }>;
+  /** Commands executed via `process.executeCommand` (non-session). */
+  execLog: string[];
   /** Emulated TTL window for signed URLs; URLs signed outside this go 403. */
   signedUrls: Array<{ token: string; expiresAt: number; port: number }>;
   /** Controls injectable faults for tests. */
@@ -73,6 +75,7 @@ export class FakeSandboxProvider implements SandboxProvider {
       envVars: { ...(params.envVars ?? {}) },
       serve,
       sessionLog: [],
+      execLog: [],
       signedUrls: [],
       faults: { expired: false, signFail: false },
     };
@@ -152,8 +155,31 @@ export class FakeSandbox implements SandboxInstance {
     return this.snap.sessionLog;
   }
 
+  /** Commands executed via `process.executeCommand` (non-session). */
+  get execLog(): string[] {
+    return this.snap.execLog;
+  }
+
   process: SandboxProcess = {
-    executeCommand: async (_command: string) => {
+    executeCommand: async (command: string) => {
+      this.snap.execLog.push(command);
+      // Minimal stubbed replies so runtime bootstrap code can probe the
+      // sandbox without hitting a shell.
+      if (/\buname -m\b/.test(command)) {
+        return { result: "x86_64\n", exitCode: 0 };
+      }
+      if (/\btest -x .*opencode-daytona-proxy\b/.test(command)) {
+        // Pretend the pre-baked binary is there so we skip the upload
+        // path — tests don't need to read real linux binaries off disk.
+        return { result: "yes\n", exitCode: 0 };
+      }
+      // `waitForPortInSandbox` probes a TCP port via bash /dev/tcp. In
+      // tests we short-circuit to "listening" so `startLocalProxy` returns
+      // immediately. Tests that want to exercise the failure path can
+      // override this per-test.
+      if (/\/dev\/tcp\//.test(command)) {
+        return { result: "", exitCode: 0 };
+      }
       return { result: "", exitCode: 0 };
     },
     createSession: async (sessionId: string) => {

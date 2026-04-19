@@ -1,15 +1,22 @@
 /**
  * Lazy, shared proxy-sandbox lifecycle manager.
  *
- * Given a SandboxProvider, `ensureRunning()` will:
- *   - list sandboxes and find the one named `daytona.proxy.sandboxName`;
- *   - provision it if missing (snapshot from config, labels.role="proxy");
- *   - start it if stopped;
- *   - push the current LLM keys + secrets into it via env vars at creation
- *     time, or through the admin endpoint afterwards.
+ * Provisions exactly one Daytona sandbox (named `daytona.proxy.sandboxName`)
+ * running the Rust `opencode-daytona-proxy` binary in proxy-server mode.
+ * The binary exposes three things:
  *
- * Returns the URLs for the LLM proxy and secrets proxy ports together
- * with the CA cert PEM (so workspace sandboxes can trust the MITM).
+ *   - Public HTTP :3000  — LLM reverse-proxy (`/llm-proxy/{anthropic,openai}/*`)
+ *                          and WebSocket tunnel bridge (`/tunnel`).
+ *   - Internal :9340     — MITM proxy the tunnel bridges into.
+ *   - Loopback :9341     — admin HTTP (PUT/GET /admin/config, /health).
+ *
+ * Real LLM keys and user secrets are NOT passed at sandbox creation time —
+ * they are pushed post-start to `/admin/config` via an in-sandbox `curl`,
+ * so Daytona's audit log of sandbox creation never sees them.
+ *
+ * Keys/secrets are swapped atomically via `arc-swap` inside the Rust
+ * binary, so calling `ensureRunning()` or `pushConfig()` again for a
+ * rolled-over key is a zero-downtime update.
  */
 
 import { randomBytes } from "node:crypto";
@@ -19,15 +26,27 @@ import type {
   SandboxProvider,
 } from "../providers/types.js";
 import type { DaytonaPluginConfig } from "../config.js";
-import { loadOrCreateCa, defaultCacheDir, type CaPair } from "./ca.js";
+import { loadOrCreateCa, type CaPair } from "./ca.js";
+import { resolveProxyBinary } from "../runtime/proxy-binary.js";
+import { shellEscape } from "../runtime/shell.js";
+
+const SUPERVISOR_SESSION = "proxy-server";
 
 export interface ProxyEndpoints {
-  /** Public-reachable HTTP(S) URL of the LLM proxy, e.g. https://preview.../ */
+  /** Public HTTPS URL of the LLM reverse-proxy (signed preview URL). */
   llmProxyUrl: string;
-  /** Public-reachable HTTPS proxy URL for HTTPS_PROXY env var. */
-  secretsProxyUrl: string;
+  /** Public WebSocket URL of the tunnel bridge (`llmProxyUrl + /tunnel`, wss://). */
+  tunnelWsUrl: string;
+  /** CA cert PEM the workspace must trust for MITM'd secret domains. */
   caCertPem: string;
+  /** Absolute path inside the workspace to write the CA PEM to. */
   caCertPath: string;
+  /**
+   * Bearer token gating `/admin/*` and `/llm-proxy/*`. Also needed by the
+   * workspace as its placeholder Anthropic/OpenAI API key so the shared
+   * LLM proxy authenticates requests coming through.
+   */
+  adminToken: string;
 }
 
 export interface ProxyManagerOptions {
@@ -35,23 +54,34 @@ export interface ProxyManagerOptions {
   config: DaytonaPluginConfig["daytona"];
   /** Override cache dir for CA generation (tests). */
   cacheDir?: string;
-  /** Whether to actually upload bootstrap script + bind proxy ports (skipped in tests). */
+  /**
+   * Whether to actually push config to `/admin/config` via in-sandbox curl
+   * after provisioning. Disabled by default in tests so the FakeSandbox
+   * doesn't try to fire a real curl — unit tests assert on the request
+   * shape directly via `pushConfig` public method.
+   */
   bootstrap?: boolean;
 }
 
 const LLM_PORT = 3000;
-const SECRETS_PORT = 9350;
+const MITM_PORT = 9340;
+const ADMIN_PORT = 9341;
 const SIGNED_URL_TTL_SECS = 86_400; // 24 h (Daytona max)
 
 export class ProxyManager {
   private readonly opts: ProxyManagerOptions;
   private inflight: Promise<ProxyEndpoints> | null = null;
   private current: { sandbox: SandboxInstance; endpoints: ProxyEndpoints } | null = null;
-  private adminToken: string;
+  private readonly adminToken: string;
 
   constructor(opts: ProxyManagerOptions) {
-    this.opts = { bootstrap: false, ...opts };
-    this.adminToken = `adm-${randomBytes(24).toString("hex")}`;
+    this.opts = { bootstrap: true, ...opts };
+    this.adminToken = `oc-proxy-${randomBytes(24).toString("hex")}`;
+  }
+
+  /** Bearer token for LLM-proxy + admin auth. Stable for the manager lifetime. */
+  get token(): string {
+    return this.adminToken;
   }
 
   async ensureRunning(): Promise<ProxyEndpoints> {
@@ -66,6 +96,58 @@ export class ProxyManager {
     // Never tear down the shared proxy sandbox — it's shared across
     // workspaces; best-effort stopping is up to the user.
     this.current = null;
+  }
+
+  /**
+   * Push the current LLM keys + user secrets to the sandbox by invoking
+   * the proxy binary's own `push-config` subcommand, which does the
+   * bearer-authed `PUT /admin/config` against its own loopback admin
+   * port. Using the binary itself avoids depending on `curl` / `wget` /
+   * any other HTTP client being in the snapshot.
+   *
+   * Safe to call repeatedly; `arc-swap` inside the Rust binary makes
+   * the replacement atomic. The body is routed through a temp file so
+   * shell quoting / argv length limits never bite.
+   */
+  async pushConfig(
+    sandbox: SandboxInstance = this.requireCurrent(),
+  ): Promise<void> {
+    const body = JSON.stringify({
+      keys: {
+        anthropic: this.opts.config.providers.anthropic?.apiKey,
+        openai: this.opts.config.providers.openai?.apiKey,
+      },
+      secrets: this.opts.config.secrets,
+    });
+    const tmpPath = "/tmp/opencode-daytona-admin.json";
+    await sandbox.fs.uploadFile(Buffer.from(body, "utf8"), tmpPath);
+    const binaryPath = await resolveProxyBinary(sandbox);
+    // Pass the token via env, not argv, so `ps` / `/proc/<pid>/cmdline`
+    // don't leak it to anything watching processes on the sandbox.
+    const res = await sandbox.process.executeCommand(
+      [
+        `PROXY_AUTH_TOKEN=${shellEscape(this.adminToken)}`,
+        `ADMIN_PORT=${ADMIN_PORT}`,
+        shellEscape(binaryPath),
+        `push-config`,
+        shellEscape(tmpPath),
+        `; rc=$?`,
+        `; shred -u ${tmpPath} 2>/dev/null || rm -f ${tmpPath}`,
+        `; exit $rc`,
+      ].join(" "),
+    );
+    if ((res.exitCode ?? 0) !== 0) {
+      throw new Error(
+        `proxy admin push failed (exit ${res.exitCode}): ${res.result ?? ""}`,
+      );
+    }
+  }
+
+  private requireCurrent(): SandboxInstance {
+    if (!this.current) {
+      throw new Error("ProxyManager.pushConfig called before ensureRunning");
+    }
+    return this.current.sandbox;
   }
 
   private async doEnsure(): Promise<ProxyEndpoints> {
@@ -85,39 +167,116 @@ export class ProxyManager {
     const endpoints = await this.resolveEndpoints(sandbox, ca);
 
     if (this.opts.bootstrap) {
-      await this.pushConfig(endpoints, ca);
+      // Make sure the Rust binary is running as a supervised Daytona
+      // session. We explicitly don't rely on the snapshot's ENTRYPOINT:
+      // (a) lets users point `proxy.snapshot` at any Linux image,
+      // (b) still works for sandboxes left over from older iterations
+      //     of the plugin that had a different ENTRYPOINT.
+      await this.ensureServerSession(sandbox, ca);
+      // Retry until admin endpoint answers — binary may take ~1s to bind.
+      await this.pushConfigWithRetry(sandbox);
     }
 
     this.current = { sandbox, endpoints };
     return endpoints;
   }
 
+  /**
+   * Start (or leave running) the Rust proxy binary as a persistent
+   * Daytona session. Idempotent: createSession is a no-op if the session
+   * already exists, and the bash-loop means calling it twice won't
+   * double-start the binary (second invocation fails to bind → retries).
+   */
+  private async ensureServerSession(
+    sandbox: SandboxInstance,
+    ca: CaPair,
+  ): Promise<void> {
+    const binary = await resolveProxyBinary(sandbox);
+    try {
+      await sandbox.process.createSession(SUPERVISOR_SESSION);
+    } catch (err) {
+      // Daytona returns `conflict: session already exists` when the
+      // session was created on a previous `ensureRunning()` call against
+      // a persisted proxy sandbox. That's fine — we still append a new
+      // supervisor command below. Re-throw anything else.
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/already exists/i.test(msg)) throw err;
+    }
+    const env = this.serverEnv(ca);
+    const envLines = Object.entries(env)
+      .map(([k, v]) => `export ${k}=${shellEscape(v)}`)
+      .join("\n");
+    const script = `
+set -e
+mkdir -p "$HOME/.opencode-daytona"
+LOG="$HOME/.opencode-daytona/proxy-server.log"
+${envLines}
+while true; do
+  ${shellEscape(binary)} >> "$LOG" 2>&1
+  echo "[proxy-server] exited at $(date -u +%FT%TZ), restarting in 1s" >> "$LOG"
+  sleep 1
+done
+`;
+    await sandbox.process.executeSessionCommand(SUPERVISOR_SESSION, {
+      command: `bash -lc ${shellEscape(script)}`,
+      async: true,
+    });
+  }
+
+  private serverEnv(ca: CaPair): Record<string, string> {
+    return {
+      CA_CERT_PEM: ca.certPem,
+      CA_KEY_PEM: ca.keyPem,
+      PROXY_AUTH_TOKEN: this.adminToken,
+      MITM_PROXY_PORT: String(MITM_PORT),
+      MITM_LISTEN_HOST: "127.0.0.1",
+      PROXY_PORT: String(LLM_PORT),
+      ADMIN_PORT: String(ADMIN_PORT),
+      RUST_LOG: "opencode_daytona_proxy=info",
+    };
+  }
+
+  private async pushConfigWithRetry(sandbox: SandboxInstance): Promise<void> {
+    const maxAttempts = 20;
+    const intervalMs = 500;
+    let lastErr: unknown = null;
+    for (let i = 0; i < maxAttempts; i++) {
+      try {
+        await this.pushConfig(sandbox);
+        return;
+      } catch (err) {
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, intervalMs));
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
   private async findExisting(): Promise<SandboxInstance | null> {
     const list = await this.opts.provider.list();
     for (const sbx of list) {
       if (sbx.name === this.opts.config.proxy.sandboxName) return sbx;
-      if (sbx.labels?.role === "proxy" && sbx.labels["proxy.name"] === this.opts.config.proxy.sandboxName)
+      if (
+        sbx.labels?.role === "proxy" &&
+        sbx.labels["proxy.name"] === this.opts.config.proxy.sandboxName
+      )
         return sbx;
     }
     return null;
   }
 
   private async provision(ca: CaPair): Promise<SandboxInstance> {
+    // Deliberately NO real keys or secrets at creation — those are pushed
+    // post-start to /admin/config. This keeps Daytona's stored creation
+    // payload free of sensitive material.
     const envVars: Record<string, string> = {
-      OPENCODE_DAYTONA_ADMIN_TOKEN: this.adminToken,
-      OPENCODE_DAYTONA_LLM_PORT: String(LLM_PORT),
-      OPENCODE_DAYTONA_SECRETS_PORT: String(SECRETS_PORT),
-      OPENCODE_DAYTONA_CONFIG_B64: Buffer.from(
-        JSON.stringify({
-          keys: {
-            anthropic: this.opts.config.providers.anthropic?.apiKey,
-            openai: this.opts.config.providers.openai?.apiKey,
-          },
-          secrets: this.opts.config.secrets,
-          ca,
-          adminToken: this.adminToken,
-        }),
-      ).toString("base64"),
+      CA_CERT_PEM: ca.certPem,
+      CA_KEY_PEM: ca.keyPem,
+      PROXY_AUTH_TOKEN: this.adminToken,
+      MITM_PROXY_PORT: String(MITM_PORT),
+      PROXY_PORT: String(LLM_PORT),
+      ADMIN_PORT: String(ADMIN_PORT),
+      RUST_LOG: "opencode_daytona_proxy=info",
     };
 
     const sandbox = await this.opts.provider.create({
@@ -137,38 +296,21 @@ export class ProxyManager {
 
   private async resolveEndpoints(sandbox: SandboxInstance, ca: CaPair): Promise<ProxyEndpoints> {
     const llm = await sandbox.getSignedPreviewUrl(LLM_PORT, SIGNED_URL_TTL_SECS);
-    const secrets = await sandbox.getSignedPreviewUrl(SECRETS_PORT, SIGNED_URL_TTL_SECS);
+    const llmHttpUrl = llm.url.replace(/\/$/, "");
+    // The WebSocket tunnel shares the same signed URL as LLM; just swap
+    // the scheme to wss:// and append /tunnel.
+    const wsBase = llmHttpUrl
+      .replace(/^http:\/\//, "ws://")
+      .replace(/^https:\/\//, "wss://");
     return {
-      llmProxyUrl: llm.url.replace(/\/$/, ""),
-      secretsProxyUrl: secrets.url.replace(/\/$/, ""),
+      llmProxyUrl: llmHttpUrl,
+      tunnelWsUrl: `${wsBase}/tunnel`,
       caCertPem: ca.certPem,
-      caCertPath: "/usr/local/share/ca-certificates/opencode-proxy.crt",
+      // Match `NODE_EXTRA_CA_CERTS` env injected into the workspace by
+      // `buildSandboxEnv`. World-writable so unprivileged sandbox users
+      // (e.g. `daytona` on `apex-default:*`) can always place it.
+      caCertPath: "/tmp/opencode-daytona-ca.pem",
+      adminToken: this.adminToken,
     };
-  }
-
-  private async pushConfig(endpoints: ProxyEndpoints, ca: CaPair): Promise<void> {
-    const body = {
-      keys: {
-        anthropic: this.opts.config.providers.anthropic?.apiKey,
-        openai: this.opts.config.providers.openai?.apiKey,
-      },
-      secrets: this.opts.config.secrets,
-    };
-    try {
-      const res = await fetch(`${endpoints.llmProxyUrl}/admin/config`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${this.adminToken}`,
-        },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        // Non-fatal — the sandbox will still work from its boot env vars.
-        // Callers can surface this via logging.
-      }
-    } catch {
-      /* ignore — bootstrap fallback from env vars is the safety net */
-    }
   }
 }

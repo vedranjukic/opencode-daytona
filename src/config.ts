@@ -36,8 +36,23 @@ export const DaytonaSectionSchema = z
     workspace: z
       .object({
         snapshot: z.string().default("opencode-default:latest"),
+        /**
+         * Absolute path inside the sandbox where the user's code is
+         * seeded and where `opencode serve` runs. Defaults to a path
+         * under the `daytona` user's home so unprivileged snapshots
+         * (e.g. `apex-default:*`) can write to it without sudo. Override
+         * if your snapshot expects a different layout (e.g. `/workspace`
+         * on the stock opencode images).
+         */
+        root: z
+          .string()
+          .regex(/^\//, "workspace.root must be an absolute path")
+          .default("/home/daytona/workspace"),
       })
-      .default({ snapshot: "opencode-default:latest" }),
+      .default({
+        snapshot: "opencode-default:latest",
+        root: "/home/daytona/workspace",
+      }),
     proxy: z
       .object({
         sandboxName: z.string().default("opencode-proxy-shared"),

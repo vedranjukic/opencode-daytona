@@ -24,10 +24,26 @@ to work.
 
 ## 2. Build the plugin
 
+The build has two parts — a Rust proxy binary and the TypeScript plugin.
+One-time toolchain prereqs on macOS:
+
+```bash
+brew tap messense/macos-cross-toolchains
+brew install \
+  messense/macos-cross-toolchains/x86_64-unknown-linux-musl \
+  messense/macos-cross-toolchains/aarch64-unknown-linux-musl
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+```
+
+Then:
+
 ```bash
 cd /Users/vedran/Projects/opencode-daytona
 npm install
-npm run build          # emits ./dist
+npm run build:all       # builds both Rust binaries + dist/
+# or separately:
+#   npm run build:proxy  → bin/opencode-daytona-proxy-linux-{amd64,arm64}
+#   npm run build        → dist/
 ```
 
 ## 3. Make the plugin importable from OpenCode
@@ -64,12 +80,12 @@ Reference the built entry file directly:
 
 Two snapshots are used:
 
-| Snapshot | Used for | How to build |
-|---|---|---|
-| `workspace.snapshot` | Per-workspace sandbox | Any Node ≥ 20 image. Baking `opencode` into it shaves ~60 s off first boot; otherwise the plugin's bash supervisor installs it lazily. |
-| `proxy.snapshot` | Shared proxy sandbox | Build and push the image in [`docker/proxy.Dockerfile`](docker/proxy.Dockerfile). See [docker/README.md](docker/README.md) for the full recipe. |
+| Snapshot             | Used for                 | How to build                                                                                                                                                                                   |
+|----------------------|--------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `workspace.snapshot` | Per-workspace sandbox    | Use [`images/workspace/Dockerfile`](images/workspace/Dockerfile) (full devcontainer with Python/Go/Node/Rust/Java + pinned `opencode-ai` + pre-baked proxy binary). Any Linux image also works — the plugin will upload the binary and `npm i -g opencode-ai@latest` lazily. |
+| `proxy.snapshot`     | Shared proxy sandbox     | Build and push the image in [`docker/proxy.Dockerfile`](docker/proxy.Dockerfile). See [docker/README.md](docker/README.md).                                                                    |
 
-Quickstart for the proxy snapshot:
+Quickstart for the proxy snapshot (after `npm run build:proxy`):
 
 ```bash
 cd /Users/vedran/Projects/opencode-daytona
@@ -91,10 +107,13 @@ docker push <registry>/<org>/opencode-daytona-proxy:latest
           "key": "{env:DAYTONA_API_KEY}",
           "url": "https://app.daytona.io/api"
         },
-        "workspace": { "snapshot": "node-22:latest" },
+        "workspace": {
+          "snapshot": "node-22:latest",
+          "root": "/home/daytona/workspace"
+        },
         "proxy": {
           "sandboxName": "opencode-proxy-shared",
-          "snapshot": "node-22:latest",
+          "snapshot": "opencode-daytona-proxy:latest",
           "autoStopMinutes": 60
         },
         "providers": {
@@ -113,7 +132,8 @@ docker push <registry>/<org>/opencode-daytona-proxy:latest
 
 `{env:VAR}` values are resolved from the shell environment at plugin
 load time. Real provider keys never leave this process — the workspace
-sandbox only gets placeholder keys plus a proxy base URL.
+sandbox only gets the adminToken as a placeholder "API key" plus a
+proxy base URL; the MITM + LLM proxy sandbox does the real swap.
 
 ## 6. Export env vars
 
@@ -148,13 +168,16 @@ In terminal B's TUI:
 Watch terminal A for the expected sequence:
 
 ```
-proxy: ensureRunning  → create sandbox       (first run only)
-proxy: signed URLs    → llm-proxy + secrets-proxy
+proxy: ensureRunning    → create sandbox       (first run only)
+proxy: signed URLs      → llm-proxy + /tunnel (wss://)
+proxy: admin push       → curl PUT /admin/config (real keys + secrets)
 provision workspace sandbox
-seedCode              → git clone or rsync
-initWorkspace         → CA install, .git/opencode, supervisor start
-target manager        → loopback forwarder bound to 127.0.0.1:<port>
-health poll           → /app → 200
+workspace: bootstrap    → mkdir + CA cert upload
+workspace: start proxy  → tunnel-client :9339 with SECRET_DOMAINS
+seedCode                → git clone or rsync
+initWorkspace           → .git/opencode, supervisor start
+target manager          → loopback forwarder bound to 127.0.0.1:<port>
+health poll             → /app → 200
 ```
 
 Subsequent workspaces reuse the shared proxy sandbox and are faster.
@@ -164,30 +187,39 @@ Subsequent workspaces reuse the shared proxy sandbox and are faster.
 Once the session opens in the new workspace, try:
 
 ```
-run `hostname && pwd && env | grep -E '^(ANTHROPIC|OPENCODE)_' | sort`
+run `hostname && pwd && env | grep -E '^(ANTHROPIC|OPENCODE|HTTPS_PROXY)' | sort`
 ```
 
 Expected output:
 
 - A Daytona-style hostname (not your laptop)
-- `/workspace` as cwd
-- `ANTHROPIC_BASE_URL=<proxy URL>/anthropic`
-- `ANTHROPIC_API_KEY=sk-opencode-daytona-placeholder-anthropic`
-  (the real key lives only on the proxy sandbox)
+- `/home/daytona/workspace` as cwd
+- `ANTHROPIC_BASE_URL=<proxy URL>/llm-proxy/anthropic`
+- `ANTHROPIC_API_KEY=oc-proxy-…` (the PROXY_AUTH_TOKEN — the real key
+  never leaves the shared proxy sandbox)
+- `HTTPS_PROXY=http://127.0.0.1:9339` (the in-workspace Rust proxy)
 - `OPENCODE_WORKSPACE_ID=<uuid>`
 - `OPENCODE_EXPERIMENTAL_WORKSPACES=true`
 
+Also verify the local proxy's health inside the sandbox:
+
+```
+run `curl -fsS http://127.0.0.1:9339/health`
+```
+
 ## 10. Troubleshooting
 
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| `Failed to resolve plugin` in serve logs | Plugin not linked / path typo | `npm link` again, or switch to absolute-path form |
-| Plugin starts but `Ctrl+W` doesn't show "Daytona" | `experimental.workspaces` false **or** env flag missing | Both the jsonc flag **and** `OPENCODE_EXPERIMENTAL_WORKSPACES=true` are required |
-| `opencode-daytona: invalid config` thrown during create | Config validation failed | Serve log prints the exact path; usually `daytona.api.key` missing or `{env:...}` unresolved |
-| `create()` hangs at "polling health" | Snapshot lacks `opencode`; fallback `npm i -g` running | Wait ~60 s for first install, or bake `opencode` into the snapshot |
-| Proxy sandbox keeps getting recreated | Daytona auto-deleted after idle timeout | Raise `proxy.autoStopMinutes`, or pre-start the sandbox in Daytona UI |
-| Config changed but workspace still sees old keys | v1 limitation — proxy env is baked at provision | Delete the proxy sandbox (name = `opencode-proxy-shared`) in Daytona UI; the next workspace create re-provisions it with fresh keys |
-| `EADDRINUSE` on loopback forwarder | Leftover forwarder from a crashed run | Kill any orphan `node` processes, or reload OpenCode |
+| Symptom                                                         | Likely cause                                                                           | Fix                                                                                                                         |
+|-----------------------------------------------------------------|----------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------|
+| `Failed to resolve plugin` in serve logs                        | Plugin not linked / path typo                                                          | `npm link` again, or switch to absolute-path form                                                                           |
+| Plugin starts but `Ctrl+W` doesn't show "Daytona"               | `experimental.workspaces` false **or** env flag missing                                | Both the jsonc flag **and** `OPENCODE_EXPERIMENTAL_WORKSPACES=true` are required                                            |
+| `opencode-daytona: invalid config` thrown during create         | Config validation failed                                                               | Serve log prints the exact path; usually `daytona.api.key` missing or `{env:...}` unresolved                                |
+| `create()` hangs at "polling health"                            | Snapshot lacks `opencode`; fallback `npm i -g` running                                 | Wait ~60 s for first install, or bake `opencode` into the snapshot                                                          |
+| `proxy admin push failed (exit 7)`                              | Shared proxy sandbox's `/admin/config` port unreachable inside the sandbox             | Usually a snapshot w/o curl installed or firewalled loopback. Check `docker/proxy.Dockerfile` matches your snapshot base.   |
+| `tunnel-client did not become healthy at http://127.0.0.1:9339` | Rust binary failed to start in the workspace                                           | Check `~/.opencode-daytona/proxy.log` inside the sandbox; likely arch mismatch between binary and snapshot.                 |
+| Proxy sandbox keeps getting recreated                           | Daytona auto-deleted after idle timeout                                                | Raise `proxy.autoStopMinutes`, or pre-start the sandbox in Daytona UI                                                       |
+| Config changed but workspace still sees old keys                | Existing shared proxy sandbox has the old values cached                                | `PUT /admin/config` is atomic; next `ensureRunning` re-pushes. Or delete the proxy sandbox and let it get recreated.        |
+| `EADDRINUSE` on loopback forwarder                              | Leftover forwarder from a crashed run                                                  | Kill any orphan `node` processes, or reload OpenCode                                                                        |
 
 ## 11. Tear down cleanly
 
@@ -211,12 +243,15 @@ Daytona, the in-repo test suite already covers that path:
 
 ```bash
 cd /Users/vedran/Projects/opencode-daytona
-npm test                                    # 49 tests, ~2 s
+npm test                  # 54 TS unit + integration tests, ~2 s
+npm run test:rust         # 25 Rust unit + integration tests
 ```
 
-This runs everything against the in-memory `FakeSandboxProvider` plus
-real local HTTP and WebSocket servers, including the target forwarder's
-retry-on-4xx behaviour and the full adaptor lifecycle.
+The TS suite runs everything against the in-memory `FakeSandboxProvider`
+plus real local HTTP and WebSocket servers, including the target
+forwarder's retry-on-4xx behaviour and the full adaptor lifecycle. The
+Rust suite exercises the admin endpoint (PUT/GET/auth), CONNECT bypass
+for non-secret domains, and host-pattern matching (exact + `*.suffix`).
 
 ## Appendix: gated real-Daytona e2e
 

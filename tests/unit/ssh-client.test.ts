@@ -34,4 +34,18 @@ describe("ssh/client — sshCommand parser", () => {
     expect(() => parseSshCommand("not-ssh")).toThrow();
     expect(() => parseSshCommand("ssh user-without-host")).toThrow();
   });
+
+  it("returns null identityFile for username-token grants (no -i)", () => {
+    // New Daytona API returns a bare `ssh <token>@host` where the token
+    // in the username is itself the bearer credential.
+    const parsed = parseSshCommand(
+      "ssh kDjXZkWhICeqRAsTOQYMEyLZhbcW22XK@ssh.app.daytona.io",
+    );
+    expect(parsed).toEqual({
+      user: "kDjXZkWhICeqRAsTOQYMEyLZhbcW22XK",
+      host: "ssh.app.daytona.io",
+      port: 22,
+      identityFile: null,
+    });
+  });
 });

@@ -9,27 +9,24 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    },
-    "./proxy-server": {
-      "types": "./dist/proxy/server.d.ts",
-      "import": "./dist/proxy/server.js"
     }
-  },
-  "bin": {
-    "opencode-daytona-proxy": "./bin/proxy-server.mjs"
   },
   "files": [
     "dist",
-    "bin",
+    "bin/opencode-daytona-proxy-linux-amd64",
+    "bin/opencode-daytona-proxy-linux-arm64",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "build:proxy": "./scripts/build-proxy.sh",
+    "build:all": "npm run build:proxy && npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "vitest run --config vitest.e2e.config.ts"
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "test:rust": "cd rust-proxy && cargo test"
   },
   "keywords": [
     "opencode",
@@ -49,7 +46,7 @@
     "@opencode-ai/plugin": "*"
   },
   "devDependencies": {
-    "@opencode-ai/plugin": "*",
+    "@opencode-ai/plugin": "^1.14.18",
     "@types/node": "^20.19.9",
     "@types/node-forge": "^1.3.14",
     "@types/ws": "^8.18.1",

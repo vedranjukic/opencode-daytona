@@ -15,7 +15,7 @@ import { join, posix } from "node:path";
 import { readdir } from "node:fs/promises";
 import { buildFilterRules, type IgnoreConfig } from "./ignore.js";
 import { getDirtyAndUntracked } from "./git-sync.js";
-import { SshClient, detectCapabilities } from "../ssh/client.js";
+import { SshClient, SshUnavailableError, detectCapabilities } from "../ssh/client.js";
 import { rsyncOverSsh, tarPipeOverSsh } from "./ssh-upload.js";
 import type { SandboxInstance } from "../providers/types.js";
 
@@ -81,21 +81,28 @@ async function pushFiles(
     const ssh =
       p.ssh ??
       new SshClient({ sandbox: p.sandbox });
-    if (transport === "rsync-ssh") {
-      await rsyncOverSsh(ssh, {
-        localRoot: p.cwd,
-        remoteRoot: p.remoteRoot,
-        filterBody,
-        filesFrom: files,
-      });
-    } else {
-      await tarPipeOverSsh(ssh, {
-        localRoot: p.cwd,
-        remoteRoot: p.remoteRoot,
-        filesFrom: files,
-      });
+    try {
+      if (transport === "rsync-ssh") {
+        await rsyncOverSsh(ssh, {
+          localRoot: p.cwd,
+          remoteRoot: p.remoteRoot,
+          filterBody,
+          filesFrom: files,
+        });
+      } else {
+        await tarPipeOverSsh(ssh, {
+          localRoot: p.cwd,
+          remoteRoot: p.remoteRoot,
+          filesFrom: files,
+        });
+      }
+      return;
+    } catch (err) {
+      // Daytona grants that only carry a username-token (no private key)
+      // can't drive a local `ssh`/`rsync` process. Fall through to the
+      // SDK upload path in that case. Other ssh errors bubble up.
+      if (!(err instanceof SshUnavailableError)) throw err;
     }
-    return;
   }
 
   // SDK fallback: upload each file individually.

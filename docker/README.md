@@ -1,57 +1,81 @@
-# Proxy sandbox image
+# Docker images
 
-This directory holds the OCI image for the shared proxy sandbox referenced
-by `daytona.proxy.snapshot` in `opencode.jsonc`. One proxy sandbox is
-shared across every workspace created by the plugin.
+This directory holds two optional images for opencode-daytona. Both are
+pulled in as Daytona snapshots and referenced from `opencode.jsonc`.
 
-## What the image contains
+| Dockerfile                            | Role                                                                 | Required?                                                 |
+|---------------------------------------|----------------------------------------------------------------------|-----------------------------------------------------------|
+| `docker/proxy.Dockerfile`             | Shared proxy sandbox — runs the Rust MITM/LLM/tunnel binary          | **Yes** (one shared sandbox backs every workspace)        |
+| [`images/workspace/Dockerfile`](../images/workspace/Dockerfile) | Full-fat workspace base (Python/Go/Node/Rust/Java LSPs + opencode + pre-baked proxy binary) | **No** — the plugin can upload the binary and install opencode lazily, but the snapshot saves ~60s on first boot  |
 
-- Node.js 22 slim runtime
-- Compiled proxy server (`dist/proxy/server.js`) + pruned runtime `node_modules`
-- `/srv/opencode-daytona-proxy/bin/proxy-server.mjs` as `ENTRYPOINT`
-- Exposes `:3000` (LLM reverse-proxy) and `:9350` (secrets MITM)
+## Build the Rust binaries first
 
-Runtime configuration arrives entirely via env vars set by `ProxyManager`
-when it creates the sandbox — nothing is baked in.
+Both images `COPY` prebuilt Linux musl binaries out of `../bin/`. Produce
+them once before the Docker builds:
 
-## Build
+```bash
+# macOS prereqs:
+brew tap messense/macos-cross-toolchains
+brew install \
+  messense/macos-cross-toolchains/x86_64-unknown-linux-musl \
+  messense/macos-cross-toolchains/aarch64-unknown-linux-musl
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
-From the **repo root** (build context must include `src/`, `package.json`,
-`bin/`, `tsconfig.json`):
+# Then from the repo root:
+npm run build:proxy
+ls bin/opencode-daytona-proxy-linux-*   # amd64 + arm64, ~6 MB each
+```
+
+The binaries are statically linked against musl so the container base
+needs no libc. They also run directly on any Linux sandbox via
+`sandbox.fs.uploadFile` (see `src/runtime/proxy-bootstrap.ts`).
+
+## Shared proxy image (`proxy.Dockerfile`)
+
+### Build
 
 ```bash
 cd /Users/vedran/Projects/opencode-daytona
 docker build -f docker/proxy.Dockerfile -t opencode-daytona-proxy:latest .
 ```
 
-Quick local sanity check — it should listen on `:3000` and `:9350` but fail
-the health check because we haven't supplied a real config:
+For multi-arch sandboxes:
+
+```bash
+docker buildx build -f docker/proxy.Dockerfile \
+  --platform linux/amd64,linux/arm64 \
+  -t <registry>/<org>/opencode-daytona-proxy:latest --push .
+```
+
+### Local sanity check
 
 ```bash
 docker run --rm -it \
-  -e OPENCODE_DAYTONA_CONFIG_B64="$(printf '%s' '{"keys":{},"secrets":[],"ca":{"certPem":"","keyPem":""},"adminToken":"t"}' | base64)" \
-  -e OPENCODE_DAYTONA_ADMIN_TOKEN=t \
-  -p 3000:3000 -p 9350:9350 \
+  -e PROXY_AUTH_TOKEN=test \
+  -e CA_CERT_PEM="$(cat /some/ca.pem)" \
+  -e CA_KEY_PEM="$(cat /some/ca.key)" \
+  -p 3000:3000 -p 9341:9341 \
   opencode-daytona-proxy:latest
-# in another terminal:
-curl -s http://127.0.0.1:3000/health   # -> "ok"
+
+# In another terminal:
+curl -fsS http://127.0.0.1:9341/health   # {"ok":true,"uptime_secs":N}
+
+# Push initial config (same contract ProxyManager.pushConfig uses):
+curl -fsS -X PUT http://127.0.0.1:9341/admin/config \
+  -H 'Authorization: Bearer test' \
+  -H 'Content-Type: application/json' \
+  -d '{"keys":{"anthropic":"sk-ant-x"},"secrets":[]}'
 ```
 
-## Push to Daytona and register as a snapshot
-
-Daytona accepts any OCI image reachable by their infrastructure. There are
-two common paths.
-
-### Via Docker Hub / ghcr.io (public or with pull creds in Daytona)
+### Push + register as a Daytona snapshot
 
 ```bash
 docker tag opencode-daytona-proxy:latest <registry>/<org>/opencode-daytona-proxy:latest
 docker push <registry>/<org>/opencode-daytona-proxy:latest
 ```
 
-Then in Daytona (UI: *Snapshots → Create snapshot*, or via their CLI) point
-at that image tag. Give the snapshot a name (e.g. `opencode-daytona-proxy`)
-and reference it in `opencode.jsonc`:
+Then in the Daytona UI (Snapshots → Create) or CLI, register the pushed
+image as a snapshot and reference it from `opencode.jsonc`:
 
 ```jsonc
 "daytona": {
@@ -62,26 +86,17 @@ and reference it in `opencode.jsonc`:
 }
 ```
 
-### Via the Daytona CLI directly
+### Rebuild after proxy changes
 
-If you have the Daytona CLI installed and authenticated:
+Any change to `rust-proxy/**` needs a rebuild: `npm run build:proxy` then
+`docker build` again, push, and delete the running proxy sandbox (default
+name `opencode-proxy-shared`) so `ProxyManager.ensureRunning()` picks up
+the new snapshot on the next workspace create.
 
-```bash
-# Push and create snapshot in one step (exact flags depend on your CLI version)
-daytona snapshot create opencode-daytona-proxy --image <registry>/<org>/opencode-daytona-proxy:latest
-```
+## Workspace image — optional, see `images/workspace/`
 
-Check their docs for the canonical flag names in your installed CLI.
-
-## Rebuild after code changes
-
-Any change to `src/proxy/**` requires rebuilding and re-pushing the image,
-then deleting the running proxy sandbox (default name
-`opencode-proxy-shared`) so `ProxyManager.ensureRunning()` recreates it
-from the new snapshot on the next workspace create.
-
-## Size target
-
-The final image is ~180 MB (pruned `node_modules` + node:22-slim).
-Switching to `node:22-alpine` drops it to ~95 MB but requires adjusting
-for musl; not worth the compat risk for v1.
+The full-fat workspace Dockerfile lives under [`images/workspace/`](../images/workspace/).
+It bakes in an up-to-date `opencode-ai`, the Rust proxy binary, and the
+usual multi-language LSP/tooling stack. See
+[images/workspace/README.md](../images/workspace/README.md) for build +
+registration instructions.

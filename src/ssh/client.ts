@@ -22,18 +22,39 @@ import { homedir } from "node:os";
 import type { Readable } from "node:stream";
 import type { SandboxInstance, SshAccessInfo } from "../providers/types.js";
 
+/**
+ * Thrown by `SshClient.ensureAccess()` when the Daytona grant cannot be
+ * used from a plain `ssh` / `rsync` process on the host (e.g. the
+ * username-token grants introduced in Daytona's newer API). Callers
+ * should catch this and fall back to a non-ssh transport.
+ */
+export class SshUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SshUnavailableError";
+  }
+}
+
 export interface ParsedSshCommand {
   user: string;
   host: string;
   port: number;
-  identityFile: string;
+  /**
+   * Absolute path to the private key file, if the ssh command supplies
+   * one via `-i`. Daytona's current `createSshAccess` grant uses a
+   * token-in-username scheme (the `user` field itself is a short-lived
+   * bearer credential) and returns no `-i` flag, so this is optional.
+   */
+  identityFile: string | null;
 }
 
 /**
  * Parse a Daytona-style ssh command into structured connection info.
  *
  * Handles the common variants seen in the wild, where `-i`, `-p` and
- * `-o` flags can appear in any order before the `user@host`.
+ * `-o` flags can appear in any order before the `user@host`. `-i` is
+ * optional — Daytona's newer API returns a bare `ssh <token>@host` that
+ * authenticates via the ephemeral token embedded in the username.
  */
 export function parseSshCommand(cmd: string): ParsedSshCommand {
   const parts = cmd.trim().split(/\s+/);
@@ -63,9 +84,6 @@ export function parseSshCommand(cmd: string): ParsedSshCommand {
 
   if (!user || !host) {
     throw new Error(`Could not determine user@host from ssh command: ${cmd}`);
-  }
-  if (!identityFile) {
-    throw new Error(`Missing -i identityFile in ssh command: ${cmd}`);
   }
 
   return { user, host, port, identityFile };
@@ -164,6 +182,18 @@ export class SshClient {
   private async refresh(): Promise<void> {
     const access: SshAccessInfo = await this.sandbox.createSshAccess(this.grantMinutes);
     const parsed = parseSshCommand(access.sshCommand);
+
+    if (!parsed.identityFile) {
+      // Newer Daytona grants embed the credential in the username and
+      // skip `-i` entirely. We can't locally materialize an ssh_config
+      // that authenticates without either a private key or a dedicated
+      // ssh helper, so surface this as a typed error and let callers
+      // fall back to a non-ssh transport (e.g. SDK file upload).
+      throw new SshUnavailableError(
+        `Daytona ssh grant has no identity file; username-token auth ` +
+          `is not supported by the local ssh client. Command was: ${access.sshCommand}`,
+      );
+    }
 
     mkdirSync(this.cacheDir, { recursive: true });
 

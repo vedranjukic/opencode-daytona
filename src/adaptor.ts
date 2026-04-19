@@ -7,7 +7,7 @@
  */
 
 import type { WorkspaceAdaptor, WorkspaceInfo } from "@opencode-ai/plugin";
-import { randomUUID } from "node:crypto";
+import { Buffer } from "node:buffer";
 import type { DaytonaPluginConfig, Secret } from "./config.js";
 import type { SandboxInstance, SandboxProvider } from "./providers/types.js";
 import { ProxyManager, type ProxyEndpoints } from "./proxy/manager.js";
@@ -18,6 +18,7 @@ import {
 import { getOrigin, getCurrentBranch } from "./sync/git-sync.js";
 import { seedCode, type Transport } from "./sync/index.js";
 import { initWorkspace, OC_PORT, WORKSPACE_ROOT } from "./runtime/workspace-init.js";
+import { startLocalProxy, TUNNEL_CLIENT_PORT } from "./runtime/proxy-bootstrap.js";
 
 const SIGNED_URL_TTL_SECS = 3600; // 60 min
 const REFRESH_SKEW_SECS = 300; // 5 min
@@ -43,6 +44,12 @@ export interface CreateDaytonaAdaptorOptions {
    * Set `maxAttempts: 0` to disable polling entirely (tests).
    */
   healthPoll?: { maxAttempts?: number; intervalMs?: number };
+  /**
+   * Skip the in-workspace Rust proxy bootstrap. Tests with
+   * `FakeSandboxProvider` use this because nothing in the fake sandbox
+   * actually listens on :9339. Production always runs it.
+   */
+  skipLocalProxy?: boolean;
 }
 
 interface WorkspaceExtra {
@@ -87,6 +94,7 @@ export function createDaytonaAdaptor(
           intervalMs:
             opts.healthPoll?.intervalMs ?? DEFAULT_HEALTH_INTERVAL_MS,
         },
+        skipLocalProxy: opts.skipLocalProxy ?? false,
       });
     },
     remove: async (info) => {
@@ -141,6 +149,7 @@ async function createImpl(args: {
   targetMgr: TargetManager;
   seedTransport: Transport;
   healthPoll: { maxAttempts: number; intervalMs: number };
+  skipLocalProxy: boolean;
 }): Promise<void> {
   const extra = args.info.extra as WorkspaceExtra;
   if (!extra || !extra.workspaceID) {
@@ -168,32 +177,77 @@ async function createImpl(args: {
   extra.sandboxId = sandbox.id;
   extra.proxyEndpoints = proxy;
 
-  // 3. Seed code.
+  const root = args.config.workspace.root ?? WORKSPACE_ROOT;
+
+  // 3. Ensure the workspace root exists and is writable by whatever user
+  //    `executeCommand` runs as. Some Daytona snapshots (e.g.
+  //    `apex-default:*`) boot with a non-root default user that can't
+  //    create top-level dirs like `/workspace`, which breaks SDK file
+  //    uploads and the `mkdir -p <root>/.git` step in `initWorkspace`.
+  //    Try the unprivileged mkdir first; if that fails, escalate via
+  //    `sudo -n`. All failures are swallowed so snapshots where this is
+  //    a no-op don't trip on it.
+  await sandbox.process.executeCommand(
+    `sh -c 'mkdir -p ${root} 2>/dev/null ` +
+      `|| sudo -n mkdir -p ${root}; ` +
+      `sudo -n chown -R "$(id -u)":"$(id -g)" ${root} 2>/dev/null ` +
+      `|| chmod -R u+rwx ${root} 2>/dev/null || true'`,
+  );
+
+  // 4. Upload the CA cert into the user-writable path so anything in the
+  //    sandbox (including the local Rust proxy) can trust MITM'd TLS.
+  //    `initWorkspace` later also copies it into the system trust store
+  //    on a best-effort basis.
+  await sandbox.fs.uploadFile(Buffer.from(proxy.caCertPem, "utf8"), proxy.caCertPath);
+
+  // 5. Start the in-workspace Rust proxy in tunnel-client mode. It
+  //    filters outbound HTTPS locally: secret-domain requests are
+  //    routed through the shared proxy's WS tunnel (where real secrets
+  //    get injected), everything else (npm, crates.io, etc.) bypasses
+  //    straight to the internet.
+  if (!args.skipLocalProxy) {
+    const secretDomains = args.config.secrets.map((s) => s.domain);
+    await startLocalProxy({
+      sandbox,
+      secretDomains,
+      tunnelWsUrl: proxy.tunnelWsUrl,
+      healthPoll: args.healthPoll.maxAttempts > 0
+        ? { maxAttempts: 30, intervalMs: 500 }
+        : { maxAttempts: 0 },
+    });
+  }
+
+  // 6. Seed code. If strategy="git" the sandbox itself runs `git clone`,
+  //    which goes through the local proxy we just started — any secret
+  //    domain (e.g. a private registry) will get the right credential.
   await seedCode({
     cwd: args.cwd,
     sandbox,
     strategy: extra.seedStrategy,
     gitOrigin: extra.gitOrigin,
     ignore: args.config.sync,
-    remoteRoot: WORKSPACE_ROOT,
+    remoteRoot: root,
     branch: args.info.branch,
     transport: args.seedTransport,
   });
 
-  // 4. Stand the loopback forwarder up so we have a stable URL to poll.
+  // 7. Stand the loopback forwarder up so we have a stable URL to poll.
   //    `target()` later will short-circuit to the same entry.
   const loopbackUrl = await args.targetMgr.forWorkspace(args.info.id, () =>
     makeWorkspaceCache(args.provider, sandbox.id),
   );
 
-  // 5. Init supervisor + CA cert, poll health through the loopback.
+  // 8. Init supervisor, poll health through the loopback.
   await initWorkspace({
     sandbox,
     workspaceID: extra.workspaceID,
+    projectID: args.info.projectID,
     caCertPem: proxy.caCertPem,
+    caCertPath: proxy.caCertPath,
     healthUrl: args.healthPoll.maxAttempts > 0 ? loopbackUrl : undefined,
     maxHealthAttempts: args.healthPoll.maxAttempts,
     healthIntervalMs: args.healthPoll.intervalMs,
+    workspaceRoot: root,
   });
 }
 
@@ -218,11 +272,11 @@ async function removeImpl(args: {
   provider: SandboxProvider;
   targetMgr: TargetManager;
 }): Promise<void> {
-  const extra = args.info.extra as WorkspaceExtra | null;
   await args.targetMgr.stop(args.info.id);
-  if (extra?.sandboxId) {
+  const sandboxId = await resolveSandboxId(args.info, args.provider);
+  if (sandboxId) {
     try {
-      const sbx = await args.provider.get(extra.sandboxId);
+      const sbx = await args.provider.get(sandboxId);
       await sbx.delete();
     } catch {
       /* sandbox may already be gone */
@@ -238,15 +292,49 @@ async function targetImpl(args: {
   | { type: "remote"; url: string; headers?: Record<string, string> }
   | { type: "local"; directory: string }
 > {
-  const extra = args.info.extra as WorkspaceExtra | null;
-  if (!extra?.sandboxId) {
+  const sandboxId = await resolveSandboxId(args.info, args.provider);
+  if (!sandboxId) {
     throw new Error(`adaptor.target called before create() for ${args.info.id}`);
   }
-  const sandboxId = extra.sandboxId;
   const url = await args.targetMgr.forWorkspace(args.info.id, () =>
     makeWorkspaceCache(args.provider, sandboxId),
   );
   return { type: "remote", url };
+}
+
+/**
+ * Resolve the Daytona sandbox id that corresponds to an opencode
+ * workspace. Opencode persists what `configure()` returns but does NOT
+ * re-persist the object we mutate during `create()`, so the
+ * `extra.sandboxId` field is reliably populated only within the same
+ * JS call-chain as `create()`. For `target()` / `remove()` coming from
+ * a later request the adaptor needs to rediscover the sandbox by
+ * looking it up by its `workspace.id` label (set in createImpl).
+ */
+async function resolveSandboxId(
+  info: WorkspaceInfo,
+  provider: SandboxProvider,
+): Promise<string | null> {
+  const extra = info.extra as WorkspaceExtra | null;
+  if (extra?.sandboxId) return extra.sandboxId;
+
+  try {
+    await provider.initialize();
+    const sandboxes = await provider.list();
+    const match = sandboxes.find(
+      (s) =>
+        s.labels?.["managed-by"] === "opencode-daytona" &&
+        s.labels?.role === "workspace" &&
+        s.labels?.["workspace.id"] === info.id,
+    );
+    if (match) {
+      if (extra) extra.sandboxId = match.id; // cache for same-process reuse
+      return match.id;
+    }
+  } catch {
+    /* provider listing failed — fall through to null */
+  }
+  return null;
 }
 
 // ── Env construction (tested in unit tests) ─────────────────────────
@@ -256,41 +344,52 @@ export interface BuildEnvParams {
   config: DaytonaPluginConfig["daytona"];
   proxy: {
     llmProxyUrl: string;
-    secretsProxyUrl: string;
+    /** Bearer token the local LLM proxy uses to authenticate requests. */
+    adminToken: string;
     caCertPath: string;
   };
+  /** Override the local proxy's listen port (tests). Defaults to 9339. */
+  localProxyPort?: number;
 }
 
 export function buildSandboxEnv(p: BuildEnvParams): Record<string, string> {
   const llmBase = p.proxy.llmProxyUrl.replace(/\/$/, "");
+  const localProxyPort = p.localProxyPort ?? TUNNEL_CLIENT_PORT;
+  const localProxyUrl = `http://127.0.0.1:${localProxyPort}`;
   const env: Record<string, string> = {
     OPENCODE_EXPERIMENTAL_WORKSPACES: "true",
     OPENCODE_WORKSPACE_ID: p.workspaceId,
-    HTTPS_PROXY: p.proxy.secretsProxyUrl,
+    // All HTTPS from the workspace goes through the local Rust proxy.
+    // It filters by secret-domain: hits on `secrets[].domain` are
+    // tunneled to the shared proxy (where real secrets get injected);
+    // everything else bypasses direct to the internet.
+    HTTPS_PROXY: localProxyUrl,
+    HTTP_PROXY: localProxyUrl,
+    NO_PROXY: "localhost,127.0.0.1,0.0.0.0,::1",
     NODE_EXTRA_CA_CERTS: p.proxy.caCertPath,
   };
 
-  // Per-provider env overrides. Keys are deliberately placeholders; the
-  // real key never leaves the control-plane host.
+  // LLM provider routing: anthropic/openai SDKs send their API key as
+  // the placeholder value; the SHARED proxy's `/llm-proxy/*` route
+  // checks it matches `PROXY_AUTH_TOKEN` (our adminToken) and then
+  // swaps in the real key server-side.
   if (p.config.providers.anthropic) {
-    env.ANTHROPIC_BASE_URL = `${llmBase}/anthropic`;
-    env.ANTHROPIC_API_KEY = placeholderKey("anthropic");
+    env.ANTHROPIC_BASE_URL = `${llmBase}/llm-proxy/anthropic`;
+    env.ANTHROPIC_API_KEY = p.proxy.adminToken;
   }
   if (p.config.providers.openai) {
-    env.OPENAI_BASE_URL = `${llmBase}/openai`;
-    env.OPENAI_API_KEY = placeholderKey("openai");
+    env.OPENAI_BASE_URL = `${llmBase}/llm-proxy/openai`;
+    env.OPENAI_API_KEY = p.proxy.adminToken;
   }
 
-  // Placeholders for configured secrets so SDKs can initialize.
+  // Placeholders for configured secrets so SDKs can initialize. The real
+  // values never leave the shared proxy sandbox — the MITM layer injects
+  // them into outbound requests at TLS-termination time.
   for (const secret of p.config.secrets) {
     if (!(secret.name in env)) env[secret.name] = placeholderSecret(secret);
   }
 
   return env;
-}
-
-function placeholderKey(provider: string): string {
-  return `sk-opencode-daytona-placeholder-${provider}`;
 }
 
 function placeholderSecret(secret: Secret): string {

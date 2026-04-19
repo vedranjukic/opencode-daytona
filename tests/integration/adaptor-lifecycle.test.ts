@@ -44,6 +44,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
       healthPoll: { maxAttempts: 0 },
     });
 
@@ -70,6 +71,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
     });
     const info = await adaptor.configure({
       id: "wk-2",
@@ -94,6 +96,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
     });
     const info = await adaptor.configure({
       id: "wk-3",
@@ -114,10 +117,16 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     );
     expect(workspaceSandbox, "workspace sandbox must have role=workspace label").toBeTruthy();
 
-    // .git/opencode must contain the workspaceID.
-    const opencodeFile = workspaceSandbox!.files.get("/workspace/.git/opencode");
+    // .git/opencode must contain ONLY the raw host projectID (not JSON,
+    // not the workspace ID). Opencode reads the file verbatim and uses
+    // its entire contents as the project id — wrapping in JSON would
+    // break the workspace-sync FK on session.project_id.
+    const opencodeFile = workspaceSandbox!.files.get(
+      "/home/daytona/workspace/.git/opencode",
+    );
     expect(opencodeFile).toBeDefined();
-    expect(opencodeFile!.toString()).toContain("wk-3");
+    const text = opencodeFile!.toString("utf8");
+    expect(text).toBe("proj-1");
 
     // Workspace sandbox must have a persistent session started and a bash
     // supervisor command scheduled.
@@ -136,6 +145,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
     });
     const info = await adaptor.configure({
       id: "wk-4",
@@ -167,6 +177,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
     });
     const info = await adaptor.configure({
       id: "wk-5",
@@ -210,6 +221,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
     });
     const info = await adaptor.configure({
       id: "wk-6",
@@ -230,7 +242,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     expect(hasProxy).toBe(true);
   });
 
-  it("create() polls /app through the loopback and returns only when healthy", async () => {
+  it("create() polls /config through the loopback and returns only when healthy", async () => {
     writeFiles(cwd.path, { "README.md": "# hi" });
     gitInit(cwd.path);
     gitCommitAll(cwd.path);
@@ -240,6 +252,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
       healthPoll: { maxAttempts: 10, intervalMs: 50 },
     });
 
@@ -253,7 +266,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       projectID: "proj-1",
     });
 
-    // Should complete without throwing — fake opencode serve returns 200 on /app.
+    // Should complete without throwing — fake opencode serve returns
+    // 200 on /config (the health path used since real opencode doesn't
+    // expose /app or /health — see workspace-init.ts).
     await adaptor.create(info);
   });
 
@@ -262,9 +277,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     gitInit(cwd.path);
     gitCommitAll(cwd.path);
 
-    // Flip every new sandbox into "always expired" mode before anyone signs
-    // a URL, so every proxied /app request returns 403 and health polling
-    // never succeeds.
+    // Flip every new sandbox into "always expired" mode before anyone
+    // signs a URL, so every proxied health request returns 403 and
+    // polling never succeeds.
     const origCreate = provider.create.bind(provider);
     provider.create = async (params) => {
       const sbx = await origCreate(params);
@@ -278,6 +293,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
       healthPoll: { maxAttempts: 3, intervalMs: 10 },
     });
 
@@ -304,6 +320,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       provider,
       cwd: cwd.path,
       seedTransport: "sdk",
+      skipLocalProxy: true,
     });
 
     const makeInfo = (id: string) => ({

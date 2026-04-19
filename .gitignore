@@ -7,3 +7,10 @@ dist/
 coverage/
 .vitest-cache/
 *.log
+
+# Rust build artifacts — the release musl binaries land in ./bin/ and
+# are committed separately so they ship with the npm package.
+rust-proxy/target/
+
+# Cursor workspace plans / transcripts (local to each developer)
+.cursor/

@@ -32,7 +32,8 @@ describe("proxy/manager", () => {
     mgr = new ProxyManager({ provider, config: cfg });
     const endpoints = await mgr.ensureRunning();
     expect(endpoints.llmProxyUrl).toMatch(/^http/);
-    expect(endpoints.secretsProxyUrl).toMatch(/^http/);
+    expect(endpoints.tunnelWsUrl).toMatch(/^wss?:\/\/.*\/tunnel$/);
+    expect(endpoints.adminToken).toMatch(/^oc-proxy-/);
     expect(endpoints.caCertPem).toContain("BEGIN CERTIFICATE");
 
     const proxyBoxes = [...provider.sandboxes.values()].filter(
@@ -40,6 +41,73 @@ describe("proxy/manager", () => {
     );
     expect(proxyBoxes.length).toBe(1);
     expect(proxyBoxes[0].name).toBe("opencode-proxy-shared");
+  });
+
+  it("provisions with env vars containing CA + token, but NOT real keys/secrets", async () => {
+    mgr = new ProxyManager({ provider, config: cfg });
+    await mgr.ensureRunning();
+    const sbx = [...provider.sandboxes.values()].find((s) => s.labels?.role === "proxy")!;
+
+    // Static env — CA + bearer + ports.
+    expect(sbx.envVars.CA_CERT_PEM).toContain("BEGIN CERTIFICATE");
+    expect(sbx.envVars.CA_KEY_PEM).toMatch(/PRIVATE KEY/);
+    expect(sbx.envVars.PROXY_AUTH_TOKEN).toMatch(/^oc-proxy-/);
+    expect(sbx.envVars.ADMIN_PORT).toBe("9341");
+    expect(sbx.envVars.MITM_PROXY_PORT).toBe("9340");
+    expect(sbx.envVars.PROXY_PORT).toBe("3000");
+
+    // Secret leakage checks — nothing sensitive at creation time.
+    const envBlob = Object.entries(sbx.envVars).map(([k, v]) => `${k}=${v}`).join("\n");
+    expect(envBlob).not.toContain("real-a");
+    expect(envBlob).not.toContain("real-o");
+    expect(envBlob).not.toContain("sk_real");
+  });
+
+  it("starts the Rust binary as a supervised session with server-mode env", async () => {
+    mgr = new ProxyManager({ provider, config: cfg });
+    await mgr.ensureRunning();
+    const sbx = [...provider.sandboxes.values()].find((s) => s.labels?.role === "proxy")!;
+    const serverSession = sbx.sessionLog.find(
+      (c) => c.session === "proxy-server" && c.command !== "__created__",
+    );
+    expect(serverSession, "proxy-server session command must be scheduled").toBeTruthy();
+    const cmd = serverSession!.command;
+    // shellEscape nests: the whole script is single-quoted for `bash -lc`,
+    // so inner single quotes appear as `'\''`.
+    expect(cmd).toContain("export CA_CERT_PEM=");
+    expect(cmd).toContain("export CA_KEY_PEM=");
+    expect(cmd).toContain("export PROXY_AUTH_TOKEN='\\''oc-proxy-");
+    expect(cmd).toContain("export MITM_PROXY_PORT='\\''9340'\\''");
+    expect(cmd).toContain("export PROXY_PORT='\\''3000'\\''");
+    expect(cmd).toContain("export ADMIN_PORT='\\''9341'\\''");
+    // The binary is invoked inside a crash-loop.
+    expect(cmd).toMatch(/while true; do[\s\S]*opencode-daytona-proxy[\s\S]*done/);
+  });
+
+  it("pushes keys + secrets post-start via the binary's push-config subcommand", async () => {
+    mgr = new ProxyManager({ provider, config: cfg });
+    await mgr.ensureRunning();
+    const sbx = [...provider.sandboxes.values()].find((s) => s.labels?.role === "proxy")!;
+
+    // The admin body is staged at /tmp/opencode-daytona-admin.json.
+    const staged = sbx.files.get("/tmp/opencode-daytona-admin.json");
+    expect(staged).toBeDefined();
+    const body = JSON.parse(staged!.toString("utf8"));
+    expect(body.keys.anthropic).toBe("real-a");
+    expect(body.keys.openai).toBe("real-o");
+    expect(body.secrets).toHaveLength(1);
+    expect(body.secrets[0].value).toBe("sk_real");
+
+    // The push-config invocation sets the bearer + admin port via env
+    // (so they don't appear in /proc/<pid>/cmdline) and invokes the
+    // proxy binary's own subcommand — no `curl` / `wget` dependency.
+    const cmd = sbx.execLog.find((c) => c.includes("push-config"));
+    expect(cmd).toBeDefined();
+    expect(cmd!).toContain("PROXY_AUTH_TOKEN='oc-proxy-");
+    expect(cmd!).toContain("ADMIN_PORT=9341");
+    expect(cmd!).toContain("push-config '/tmp/opencode-daytona-admin.json'");
+    expect(cmd!).toMatch(/shred -u|rm -f/);
+    expect(cmd!).not.toContain("curl ");
   });
 
   it("ensureRunning() reuses an existing proxy sandbox across calls", async () => {

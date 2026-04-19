@@ -2,61 +2,52 @@
 # ---------------------------------------------------------------------------
 # opencode-daytona proxy-sandbox image.
 #
-# Build context must be the repo root (so we can COPY package.json, src, etc).
-# The resulting image is meant to be pushed to Daytona as a snapshot and
-# referenced from `daytona.proxy.snapshot` in opencode.jsonc.
+# Single-purpose image for the SHARED proxy sandbox. Runs the Rust
+# `opencode-daytona-proxy` binary in proxy-server mode:
+#   - MITM on 9340 (CONNECT + secret auth injection)
+#   - LLM routes + /tunnel WS bridge on 3000 (public via signed URL)
+#   - Admin on 9341 (127.0.0.1 only)
 #
-# The image boots the proxy server (LLM reverse-proxy on :3000 + secrets
-# MITM on :9350). Config is passed at sandbox-creation time via env vars
-# set by `ProxyManager`:
-#   OPENCODE_DAYTONA_CONFIG_B64
-#   OPENCODE_DAYTONA_ADMIN_TOKEN
-#   OPENCODE_DAYTONA_LLM_PORT      (optional)
-#   OPENCODE_DAYTONA_SECRETS_PORT  (optional)
-#
-# Build:
+# Build (from the repo root):
+#   # Stage the prebuilt binaries first so the Dockerfile just COPYs them:
+#   npm run build:proxy
 #   docker build -f docker/proxy.Dockerfile -t opencode-daytona-proxy:latest .
+#
+# The Rust binary is statically linked against musl so the runtime base
+# doesn't need a libc. We still use debian-slim for curl/certificate
+# tooling (the Daytona daemon helpers are dropped in at snapshot time).
 # ---------------------------------------------------------------------------
 
-# ── Stage 1: build ─────────────────────────────────────────────────────────
-FROM node:22-slim AS build
-WORKDIR /src
+FROM debian:bookworm-slim
 
-# Install ALL deps (including dev) for the build.
-COPY package.json package-lock.json tsconfig.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      sudo \
+    && rm -rf /var/lib/apt/lists/*
 
-# Copy only what the proxy build needs.
-COPY src ./src
+# Reuse a `daytona` user matching Daytona's default uid/gid.
+RUN useradd -m daytona \
+    && echo "daytona ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/91-daytona \
+    && chmod 0440 /etc/sudoers.d/91-daytona
 
-# Emit JS into /src/dist.
-RUN npx tsc -p tsconfig.json
+# Pick the binary matching the build arch. `npm run build:proxy` emits
+# both; we select via TARGETARCH which Docker buildx sets automatically.
+ARG TARGETARCH
+COPY bin/opencode-daytona-proxy-linux-${TARGETARCH} /usr/local/bin/opencode-daytona-proxy
+RUN chmod +x /usr/local/bin/opencode-daytona-proxy
 
-# Prune dev deps so we copy a small production node_modules forward.
-RUN --mount=type=cache,target=/root/.npm npm prune --omit=dev
+# Default ports (overridable at runtime).
+ENV MITM_PROXY_PORT=9340 \
+    PROXY_PORT=3000 \
+    ADMIN_PORT=9341 \
+    RUST_LOG=opencode_daytona_proxy=info
 
-# ── Stage 2: runtime ───────────────────────────────────────────────────────
-FROM node:22-slim AS runtime
+EXPOSE 3000
 
-# node:22-slim already ships a `node` user at UID/GID 1000 — reuse it
-# rather than re-creating, which would collide.
+HEALTHCHECK --interval=10s --timeout=3s --start-period=3s \
+  CMD curl -fsS http://127.0.0.1:${ADMIN_PORT}/health || exit 1
 
-WORKDIR /srv/opencode-daytona-proxy
-COPY --from=build /src/package.json ./package.json
-COPY --from=build /src/dist ./dist
-COPY --from=build /src/node_modules ./node_modules
-COPY bin ./bin
-RUN chmod +x ./bin/proxy-server.mjs && chown -R node:node /srv/opencode-daytona-proxy
-
-USER node
-
-# Ports must match defaults in src/proxy/server.ts.
-EXPOSE 3000 9350
-
-# Daytona polls TCP on these ports to decide readiness; the Node server
-# starts listening within ~200ms of process start, so no HEALTHCHECK body
-# is strictly required. We add one for local `docker run` ergonomics.
-HEALTHCHECK --interval=10s --timeout=3s --start-period=5s \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.OPENCODE_DAYTONA_LLM_PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
-
-ENTRYPOINT ["node", "/srv/opencode-daytona-proxy/bin/proxy-server.mjs"]
+USER daytona
+WORKDIR /home/daytona
+ENTRYPOINT ["/usr/local/bin/opencode-daytona-proxy"]
