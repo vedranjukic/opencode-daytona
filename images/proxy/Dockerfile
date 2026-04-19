@@ -11,7 +11,7 @@
 # Build (from the repo root):
 #   # Stage the prebuilt binaries first so the Dockerfile just COPYs them:
 #   npm run build:proxy
-#   docker build -f docker/proxy.Dockerfile -t opencode-daytona-proxy:latest .
+#   docker build -f images/proxy/Dockerfile -t opencode-daytona-proxy:latest .
 #
 # The Rust binary is statically linked against musl so the runtime base
 # doesn't need a libc. We still use debian-slim for curl/certificate

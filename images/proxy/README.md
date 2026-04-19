@@ -1,17 +1,16 @@
-# Docker images
+# Shared proxy image
 
-This directory holds two optional images for opencode-daytona. Both are
-pulled in as Daytona snapshots and referenced from `opencode.jsonc`.
+Single-purpose image for the **shared proxy sandbox** — one sandbox
+backs every workspace, running the Rust `opencode-daytona-proxy` binary
+in proxy-server mode (MITM on 9340, LLM/tunnel on 3000, admin on 9341).
 
-| Dockerfile                            | Role                                                                 | Required?                                                 |
-|---------------------------------------|----------------------------------------------------------------------|-----------------------------------------------------------|
-| `docker/proxy.Dockerfile`             | Shared proxy sandbox — runs the Rust MITM/LLM/tunnel binary          | **Yes** (one shared sandbox backs every workspace)        |
-| [`images/workspace/Dockerfile`](../images/workspace/Dockerfile) | Full-fat workspace base (Python/Go/Node/Rust/Java LSPs + opencode + pre-baked proxy binary) | **No** — the plugin can upload the binary and install opencode lazily, but the snapshot saves ~60s on first boot  |
+Required for any multi-workspace setup. Referenced from `opencode.jsonc`
+as `daytona.proxy.snapshot`.
 
-## Build the Rust binaries first
+## Prereqs — build the Rust binary first
 
-Both images `COPY` prebuilt Linux musl binaries out of `../bin/`. Produce
-them once before the Docker builds:
+The Dockerfile `COPY`s prebuilt Linux musl binaries out of `../../bin/`.
+Produce them once before the Docker build:
 
 ```bash
 # macOS prereqs:
@@ -30,24 +29,22 @@ The binaries are statically linked against musl so the container base
 needs no libc. They also run directly on any Linux sandbox via
 `sandbox.fs.uploadFile` (see `src/runtime/proxy-bootstrap.ts`).
 
-## Shared proxy image (`proxy.Dockerfile`)
-
-### Build
+## Build
 
 ```bash
 cd /Users/vedran/Projects/opencode-daytona
-docker build -f docker/proxy.Dockerfile -t opencode-daytona-proxy:latest .
+docker build -f images/proxy/Dockerfile -t opencode-daytona-proxy:latest .
 ```
 
 For multi-arch sandboxes:
 
 ```bash
-docker buildx build -f docker/proxy.Dockerfile \
+docker buildx build -f images/proxy/Dockerfile \
   --platform linux/amd64,linux/arm64 \
   -t <registry>/<org>/opencode-daytona-proxy:latest --push .
 ```
 
-### Local sanity check
+## Local sanity check
 
 ```bash
 docker run --rm -it \
@@ -67,7 +64,7 @@ curl -fsS -X PUT http://127.0.0.1:9341/admin/config \
   -d '{"keys":{"anthropic":"sk-ant-x"},"secrets":[]}'
 ```
 
-### Push + register as a Daytona snapshot
+## Push + register as a Daytona snapshot
 
 ```bash
 docker tag opencode-daytona-proxy:latest <registry>/<org>/opencode-daytona-proxy:latest
@@ -86,17 +83,9 @@ image as a snapshot and reference it from `opencode.jsonc`:
 }
 ```
 
-### Rebuild after proxy changes
+## Rebuild after proxy changes
 
 Any change to `rust-proxy/**` needs a rebuild: `npm run build:proxy` then
 `docker build` again, push, and delete the running proxy sandbox (default
 name `opencode-proxy-shared`) so `ProxyManager.ensureRunning()` picks up
 the new snapshot on the next workspace create.
-
-## Workspace image — optional, see `images/workspace/`
-
-The full-fat workspace Dockerfile lives under [`images/workspace/`](../images/workspace/).
-It bakes in an up-to-date `opencode-ai`, the Rust proxy binary, and the
-usual multi-language LSP/tooling stack. See
-[images/workspace/README.md](../images/workspace/README.md) for build +
-registration instructions.

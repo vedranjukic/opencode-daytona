@@ -5,7 +5,7 @@
  * Steps:
  *   1. Pick a binary for the sandbox's CPU architecture. If a pre-baked
  *      `/usr/local/bin/opencode-daytona-proxy` exists (see
- *      `docker/workspace.Dockerfile`) we reuse it; otherwise upload the
+ *      `images/workspace/Dockerfile`) we reuse it; otherwise upload the
  *      bundled prebuilt musl binary from the npm package into
  *      `~/.opencode-daytona/proxy` and `chmod +x`.
  *   2. Start it in a persistent Daytona supervisor session with the

@@ -83,13 +83,13 @@ Two snapshots are used:
 | Snapshot             | Used for                 | How to build                                                                                                                                                                                   |
 |----------------------|--------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `workspace.snapshot` | Per-workspace sandbox    | Use [`images/workspace/Dockerfile`](images/workspace/Dockerfile) (full devcontainer with Python/Go/Node/Rust/Java + pinned `opencode-ai` + pre-baked proxy binary). Any Linux image also works — the plugin will upload the binary and `npm i -g opencode-ai@latest` lazily. |
-| `proxy.snapshot`     | Shared proxy sandbox     | Build and push the image in [`docker/proxy.Dockerfile`](docker/proxy.Dockerfile). See [docker/README.md](docker/README.md).                                                                    |
+| `proxy.snapshot`     | Shared proxy sandbox     | Build and push the image in [`images/proxy/Dockerfile`](images/proxy/Dockerfile). See [images/proxy/README.md](images/proxy/README.md).                                                        |
 
 Quickstart for the proxy snapshot (after `npm run build:proxy`):
 
 ```bash
 cd /Users/vedran/Projects/opencode-daytona
-docker build -f docker/proxy.Dockerfile -t <registry>/<org>/opencode-daytona-proxy:latest .
+docker build -f images/proxy/Dockerfile -t <registry>/<org>/opencode-daytona-proxy:latest .
 docker push <registry>/<org>/opencode-daytona-proxy:latest
 # then register the pushed tag as a snapshot in the Daytona UI/CLI
 ```
@@ -215,7 +215,7 @@ run `curl -fsS http://127.0.0.1:9339/health`
 | Plugin starts but `Ctrl+W` doesn't show "Daytona"               | `experimental.workspaces` false **or** env flag missing                                | Both the jsonc flag **and** `OPENCODE_EXPERIMENTAL_WORKSPACES=true` are required                                            |
 | `opencode-daytona: invalid config` thrown during create         | Config validation failed                                                               | Serve log prints the exact path; usually `daytona.api.key` missing or `{env:...}` unresolved                                |
 | `create()` hangs at "polling health"                            | Snapshot lacks `opencode`; fallback `npm i -g` running                                 | Wait ~60 s for first install, or bake `opencode` into the snapshot                                                          |
-| `proxy admin push failed (exit 7)`                              | Shared proxy sandbox's `/admin/config` port unreachable inside the sandbox             | Usually a snapshot w/o curl installed or firewalled loopback. Check `docker/proxy.Dockerfile` matches your snapshot base.   |
+| `proxy admin push failed (exit 7)`                              | Shared proxy sandbox's `/admin/config` port unreachable inside the sandbox             | Usually a snapshot w/o curl installed or firewalled loopback. Check `images/proxy/Dockerfile` matches your snapshot base.   |
 | `tunnel-client did not become healthy at http://127.0.0.1:9339` | Rust binary failed to start in the workspace                                           | Check `~/.opencode-daytona/proxy.log` inside the sandbox; likely arch mismatch between binary and snapshot.                 |
 | Proxy sandbox keeps getting recreated                           | Daytona auto-deleted after idle timeout                                                | Raise `proxy.autoStopMinutes`, or pre-start the sandbox in Daytona UI                                                       |
 | Config changed but workspace still sees old keys                | Existing shared proxy sandbox has the old values cached                                | `PUT /admin/config` is atomic; next `ensureRunning` re-pushes. Or delete the proxy sandbox and let it get recreated.        |

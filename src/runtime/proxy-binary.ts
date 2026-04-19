@@ -6,7 +6,7 @@
  * Order:
  *   1. If `/usr/local/bin/opencode-daytona-proxy` exists and is
  *      executable in the sandbox, use it. This is the pre-baked path
- *      from `docker/proxy.Dockerfile` and `docker/workspace.Dockerfile`.
+ *      from `images/proxy/Dockerfile` and `images/workspace/Dockerfile`.
  *   2. Otherwise upload the matching arch's musl binary from the npm
  *      package's `bin/` directory to `~/.opencode-daytona/proxy` and
  *      `chmod +x` it.
