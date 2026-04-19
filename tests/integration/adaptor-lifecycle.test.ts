@@ -43,6 +43,8 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       config: baseConfig(),
       provider,
       cwd: cwd.path,
+      seedTransport: "sdk",
+      healthPoll: { maxAttempts: 0 },
     });
 
     const info = await adaptor.configure({
@@ -67,6 +69,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       config: baseConfig(),
       provider,
       cwd: cwd.path,
+      seedTransport: "sdk",
     });
     const info = await adaptor.configure({
       id: "wk-2",
@@ -90,6 +93,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       config: baseConfig(),
       provider,
       cwd: cwd.path,
+      seedTransport: "sdk",
     });
     const info = await adaptor.configure({
       id: "wk-3",
@@ -131,6 +135,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       config: baseConfig(),
       provider,
       cwd: cwd.path,
+      seedTransport: "sdk",
     });
     const info = await adaptor.configure({
       id: "wk-4",
@@ -161,6 +166,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       config: baseConfig(),
       provider,
       cwd: cwd.path,
+      seedTransport: "sdk",
     });
     const info = await adaptor.configure({
       id: "wk-5",
@@ -203,6 +209,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       config: baseConfig(),
       provider,
       cwd: cwd.path,
+      seedTransport: "sdk",
     });
     const info = await adaptor.configure({
       id: "wk-6",
@@ -223,6 +230,70 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     expect(hasProxy).toBe(true);
   });
 
+  it("create() polls /app through the loopback and returns only when healthy", async () => {
+    writeFiles(cwd.path, { "README.md": "# hi" });
+    gitInit(cwd.path);
+    gitCommitAll(cwd.path);
+
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+      seedTransport: "sdk",
+      healthPoll: { maxAttempts: 10, intervalMs: 50 },
+    });
+
+    const info = await adaptor.configure({
+      id: "wk-health",
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+
+    // Should complete without throwing — fake opencode serve returns 200 on /app.
+    await adaptor.create(info);
+  });
+
+  it("create() surfaces a timeout when the sandbox never goes healthy", async () => {
+    writeFiles(cwd.path, { "README.md": "# hi" });
+    gitInit(cwd.path);
+    gitCommitAll(cwd.path);
+
+    // Flip every new sandbox into "always expired" mode before anyone signs
+    // a URL, so every proxied /app request returns 403 and health polling
+    // never succeeds.
+    const origCreate = provider.create.bind(provider);
+    provider.create = async (params) => {
+      const sbx = await origCreate(params);
+      const snap = [...provider.sandboxes.values()].find((s) => s.id === sbx.id);
+      if (snap) snap.faults.expired = true;
+      return sbx;
+    };
+
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+      seedTransport: "sdk",
+      healthPoll: { maxAttempts: 3, intervalMs: 10 },
+    });
+
+    const info = await adaptor.configure({
+      id: "wk-health-fail",
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+
+    await expect(adaptor.create(info)).rejects.toThrow(/not become healthy/i);
+  });
+
   it("second workspace reuses the shared proxy sandbox", async () => {
     writeFiles(cwd.path, { "README.md": "# hi" });
     gitInit(cwd.path);
@@ -232,6 +303,7 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       config: baseConfig(),
       provider,
       cwd: cwd.path,
+      seedTransport: "sdk",
     });
 
     const makeInfo = (id: string) => ({

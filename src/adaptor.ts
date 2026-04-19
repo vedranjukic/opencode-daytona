@@ -16,11 +16,13 @@ import {
   TargetManager,
 } from "./target/index.js";
 import { getOrigin, getCurrentBranch } from "./sync/git-sync.js";
-import { seedCode } from "./sync/index.js";
+import { seedCode, type Transport } from "./sync/index.js";
 import { initWorkspace, OC_PORT, WORKSPACE_ROOT } from "./runtime/workspace-init.js";
 
 const SIGNED_URL_TTL_SECS = 3600; // 60 min
 const REFRESH_SKEW_SECS = 300; // 5 min
+const DEFAULT_HEALTH_ATTEMPTS = 60;
+const DEFAULT_HEALTH_INTERVAL_MS = 1000;
 
 export interface CreateDaytonaAdaptorOptions {
   config: DaytonaPluginConfig;
@@ -30,8 +32,17 @@ export interface CreateDaytonaAdaptorOptions {
   targetManager?: TargetManager;
   /** Test override for the proxy manager. */
   proxyManager?: ProxyManager;
-  /** Skip the upstream health poll inside create() — tests only. */
-  skipHealthPoll?: boolean;
+  /**
+   * Force a specific transport for code seeding. Defaults to "auto"
+   * (native rsync → tar|ssh → SDK). Useful in tests to force the SDK
+   * path when ssh isn't available.
+   */
+  seedTransport?: Transport;
+  /**
+   * Health poll settings applied in `create()`. Default 60 attempts @ 1s.
+   * Set `maxAttempts: 0` to disable polling entirely (tests).
+   */
+  healthPoll?: { maxAttempts?: number; intervalMs?: number };
 }
 
 interface WorkspaceExtra {
@@ -68,7 +79,14 @@ export function createDaytonaAdaptor(
         config: cfg,
         provider,
         proxyMgr,
-        skipHealthPoll: opts.skipHealthPoll ?? true, // default off — fake sandbox can't serve real opencode
+        targetMgr,
+        seedTransport: opts.seedTransport ?? "auto",
+        healthPoll: {
+          maxAttempts:
+            opts.healthPoll?.maxAttempts ?? DEFAULT_HEALTH_ATTEMPTS,
+          intervalMs:
+            opts.healthPoll?.intervalMs ?? DEFAULT_HEALTH_INTERVAL_MS,
+        },
       });
     },
     remove: async (info) => {
@@ -120,7 +138,9 @@ async function createImpl(args: {
   config: DaytonaPluginConfig["daytona"];
   provider: SandboxProvider;
   proxyMgr: ProxyManager;
-  skipHealthPoll: boolean;
+  targetMgr: TargetManager;
+  seedTransport: Transport;
+  healthPoll: { maxAttempts: number; intervalMs: number };
 }): Promise<void> {
   const extra = args.info.extra as WorkspaceExtra;
   if (!extra || !extra.workspaceID) {
@@ -157,17 +177,39 @@ async function createImpl(args: {
     ignore: args.config.sync,
     remoteRoot: WORKSPACE_ROOT,
     branch: args.info.branch,
-    // tests run against FakeSandboxProvider without ssh; force sdk path
-    transport: args.skipHealthPoll ? "sdk" : "auto",
+    transport: args.seedTransport,
   });
 
-  // 4. Init supervisor + CA cert.
+  // 4. Stand the loopback forwarder up so we have a stable URL to poll.
+  //    `target()` later will short-circuit to the same entry.
+  const loopbackUrl = await args.targetMgr.forWorkspace(args.info.id, () =>
+    makeWorkspaceCache(args.provider, sandbox.id),
+  );
+
+  // 5. Init supervisor + CA cert, poll health through the loopback.
   await initWorkspace({
     sandbox,
     workspaceID: extra.workspaceID,
     caCertPem: proxy.caCertPem,
-    healthUrl: args.skipHealthPoll ? undefined : undefined, // filled by the real-e2e path via target
-    maxHealthAttempts: 0,
+    healthUrl: args.healthPoll.maxAttempts > 0 ? loopbackUrl : undefined,
+    maxHealthAttempts: args.healthPoll.maxAttempts,
+    healthIntervalMs: args.healthPoll.intervalMs,
+  });
+}
+
+function makeWorkspaceCache(
+  provider: SandboxProvider,
+  sandboxId: string,
+): SignedUrlCache {
+  return new SignedUrlCache({
+    sign: async () => {
+      const sbx = await provider.get(sandboxId);
+      if (sbx.state === "stopped") await sbx.start();
+      const { url } = await sbx.getSignedPreviewUrl(OC_PORT, SIGNED_URL_TTL_SECS);
+      return { url, expiresAt: Date.now() + SIGNED_URL_TTL_SECS * 1000 };
+    },
+    ttlSecs: SIGNED_URL_TTL_SECS,
+    refreshSkewSecs: REFRESH_SKEW_SECS,
   });
 }
 
@@ -201,24 +243,8 @@ async function targetImpl(args: {
     throw new Error(`adaptor.target called before create() for ${args.info.id}`);
   }
   const sandboxId = extra.sandboxId;
-  const url = await args.targetMgr.forWorkspace(
-    args.info.id,
-    () =>
-      new SignedUrlCache({
-        sign: async () => {
-          const sbx = await args.provider.get(sandboxId);
-          if (sbx.state === "stopped") {
-            await sbx.start();
-          }
-          const { url } = await sbx.getSignedPreviewUrl(OC_PORT, SIGNED_URL_TTL_SECS);
-          return {
-            url,
-            expiresAt: Date.now() + SIGNED_URL_TTL_SECS * 1000,
-          };
-        },
-        ttlSecs: SIGNED_URL_TTL_SECS,
-        refreshSkewSecs: REFRESH_SKEW_SECS,
-      }),
+  const url = await args.targetMgr.forWorkspace(args.info.id, () =>
+    makeWorkspaceCache(args.provider, sandboxId),
   );
   return { type: "remote", url };
 }

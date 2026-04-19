@@ -154,7 +154,12 @@ Daytona workspace sandbox  (opencode serve under bash restart loop)
 
 ```
 npm test           # unit + integration (in-memory fake provider)
-DAYTONA_API_KEY_E2E=... OPENCODE_DAYTONA_SNAPSHOT=... npm run test:e2e
+
+# Real Daytona round-trip — needs both env vars set:
+DAYTONA_API_KEY_E2E=<key> \
+OPENCODE_DAYTONA_SNAPSHOT=<workspace snapshot> \
+OPENCODE_DAYTONA_PROXY_SNAPSHOT=<proxy snapshot, optional> \
+  npm run test:e2e
 ```
 
 ## Limitations (v1)
@@ -164,6 +169,11 @@ DAYTONA_API_KEY_E2E=... OPENCODE_DAYTONA_SNAPSHOT=... npm run test:e2e
 - Workspace forking (`from` argument) is not yet supported by OpenCode.
 - `.git/opencode` is written manually; OpenCode will automate this
   upstream in a future release.
+- Key rotation: changing `daytona.providers.*` or `daytona.secrets` after
+  the shared proxy sandbox has been provisioned requires deleting the
+  proxy sandbox (named by `daytona.proxy.sandboxName`) so it gets
+  re-created with the new config. A live-refresh admin endpoint exists on
+  the proxy server but is not yet used from the control plane.
 
 ## License
 
