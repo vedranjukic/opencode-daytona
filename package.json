@@ -1,0 +1,59 @@
+{
+  "name": "opencode-daytona",
+  "version": "0.1.0",
+  "description": "OpenCode experimental workspace plugin backed by Daytona sandboxes",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./proxy-server": {
+      "types": "./dist/proxy/server.d.ts",
+      "import": "./dist/proxy/server.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "daytona",
+    "workspace",
+    "sandbox"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@daytonaio/sdk": "^0.158.0",
+    "node-forge": "^1.3.3",
+    "undici": "^6.21.1",
+    "zod": "^3.23.8"
+  },
+  "peerDependencies": {
+    "@opencode-ai/plugin": "*"
+  },
+  "devDependencies": {
+    "@opencode-ai/plugin": "*",
+    "@types/node": "^20.19.9",
+    "@types/node-forge": "^1.3.14",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.9.2",
+    "vitest": "^2.1.9",
+    "ws": "^8.20.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

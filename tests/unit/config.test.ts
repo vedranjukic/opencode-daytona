@@ -1,0 +1,79 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { loadConfig, resolveEnvPlaceholders } from "../../src/config.js";
+
+describe("config", () => {
+  const saved: Record<string, string | undefined> = {};
+  beforeEach(() => {
+    saved.DAYTONA_API_KEY = process.env.DAYTONA_API_KEY;
+    saved.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+  });
+  afterEach(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it("resolves {env:VAR} placeholders", () => {
+    process.env.DAYTONA_API_KEY = "dayt-123";
+    process.env.ANTHROPIC_API_KEY = "ant-456";
+    const resolved = resolveEnvPlaceholders({
+      a: "{env:DAYTONA_API_KEY}",
+      nested: { b: "{env:ANTHROPIC_API_KEY}", c: "literal" },
+      arr: ["{env:DAYTONA_API_KEY}", "x"],
+    });
+    expect(resolved).toEqual({
+      a: "dayt-123",
+      nested: { b: "ant-456", c: "literal" },
+      arr: ["dayt-123", "x"],
+    });
+  });
+
+  it("leaves undefined env vars as empty strings", () => {
+    delete process.env.DEFINITELY_NOT_SET;
+    const resolved = resolveEnvPlaceholders({ a: "{env:DEFINITELY_NOT_SET}" });
+    expect(resolved).toEqual({ a: "" });
+  });
+
+  it("parses a valid daytona config block", () => {
+    const raw = {
+      daytona: {
+        api: { key: "k", url: "https://app.daytona.io/api" },
+        workspace: { snapshot: "opencode:latest" },
+        proxy: { sandboxName: "p", snapshot: "proxy:latest", autoStopMinutes: 60 },
+        providers: { anthropic: { apiKey: "a" } },
+        secrets: [{ name: "S", domain: "api.stripe.com", authType: "bearer", value: "v" }],
+        sync: { extraIgnore: ["a/"], forceSync: ["b/"] },
+      },
+    };
+    const cfg = loadConfig(raw);
+    expect(cfg.daytona.api.key).toBe("k");
+    expect(cfg.daytona.providers.anthropic?.apiKey).toBe("a");
+    expect(cfg.daytona.secrets).toHaveLength(1);
+    expect(cfg.daytona.sync.extraIgnore).toEqual(["a/"]);
+    expect(cfg.daytona.sync.forceSync).toEqual(["b/"]);
+  });
+
+  it("applies sensible defaults", () => {
+    const cfg = loadConfig({ daytona: { api: { key: "k" } } });
+    expect(cfg.daytona.api.url).toMatch(/daytona/);
+    expect(cfg.daytona.proxy.sandboxName).toBeTruthy();
+    expect(cfg.daytona.sync.extraIgnore).toEqual([]);
+    expect(cfg.daytona.sync.forceSync).toEqual([]);
+  });
+
+  it("rejects config missing daytona.api.key", () => {
+    expect(() => loadConfig({ daytona: {} })).toThrow(/api.*key/i);
+  });
+
+  it("rejects invalid secrets shape", () => {
+    expect(() =>
+      loadConfig({
+        daytona: {
+          api: { key: "k" },
+          secrets: [{ name: "X" }],
+        },
+      }),
+    ).toThrow();
+  });
+});

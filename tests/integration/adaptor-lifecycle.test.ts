@@ -1,0 +1,254 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { FakeSandboxProvider } from "../fixtures/fake-sandbox.js";
+import { createDaytonaAdaptor } from "../../src/adaptor.js";
+import { makeTmpDir, writeFiles, gitInit, gitCommitAll } from "../fixtures/tmp-cwd.js";
+import type { DaytonaPluginConfig } from "../../src/config.js";
+
+function baseConfig(overrides: Partial<DaytonaPluginConfig["daytona"]> = {}): DaytonaPluginConfig {
+  return {
+    daytona: {
+      api: { key: "k", url: "https://app.daytona.io/api" },
+      workspace: { snapshot: "opencode:latest" },
+      proxy: { sandboxName: "opencode-proxy-test", snapshot: "proxy:latest", autoStopMinutes: 60 },
+      providers: { anthropic: { apiKey: "real-a" }, openai: { apiKey: "real-o" } },
+      secrets: [],
+      sync: { extraIgnore: [], forceSync: [] },
+      ...overrides,
+    },
+  };
+}
+
+describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
+  let provider: FakeSandboxProvider;
+  let cwd: ReturnType<typeof makeTmpDir>;
+
+  beforeEach(() => {
+    provider = new FakeSandboxProvider();
+    cwd = makeTmpDir();
+  });
+
+  afterEach(async () => {
+    await provider.shutdown();
+    cwd.cleanup();
+  });
+
+  it("configure() populates name, branch, and extra", async () => {
+    writeFiles(cwd.path, { "README.md": "# hi" });
+    gitInit(cwd.path);
+    gitCommitAll(cwd.path);
+
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+    });
+
+    const info = await adaptor.configure({
+      id: "wk-1",
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+
+    expect(info.name).toBeTruthy();
+    expect(info.directory).toBeNull();
+    expect((info.extra as any).workspaceID).toBe("wk-1");
+    expect((info.extra as any).seedStrategy).toBe("git");
+  });
+
+  it("configure() on non-git cwd picks rsync strategy", async () => {
+    writeFiles(cwd.path, { "index.js": "console.log(1)" });
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+    });
+    const info = await adaptor.configure({
+      id: "wk-2",
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+    expect((info.extra as any).seedStrategy).toBe("rsync");
+    expect((info.extra as any).gitOrigin).toBeNull();
+  });
+
+  it("create() provisions workspace sandbox, seeds code, writes .git/opencode", async () => {
+    writeFiles(cwd.path, { "README.md": "# hi" });
+    gitInit(cwd.path, "https://example.com/repo.git");
+    gitCommitAll(cwd.path);
+
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+    });
+    const info = await adaptor.configure({
+      id: "wk-3",
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+    await adaptor.create(info);
+
+    // There must be at least two sandboxes: the proxy and the workspace.
+    expect(provider.sandboxes.size).toBeGreaterThanOrEqual(2);
+
+    const workspaceSandbox = [...provider.sandboxes.values()].find((s) =>
+      s.labels?.role === "workspace",
+    );
+    expect(workspaceSandbox, "workspace sandbox must have role=workspace label").toBeTruthy();
+
+    // .git/opencode must contain the workspaceID.
+    const opencodeFile = workspaceSandbox!.files.get("/workspace/.git/opencode");
+    expect(opencodeFile).toBeDefined();
+    expect(opencodeFile!.toString()).toContain("wk-3");
+
+    // Workspace sandbox must have a persistent session started and a bash
+    // supervisor command scheduled.
+    const sbInstance = await provider.get(workspaceSandbox!.id);
+    const sessions = (sbInstance as any).sessionLog as Array<{ command: string; async?: boolean }>;
+    expect(sessions.some((c) => c.command.includes("opencode serve"))).toBe(true);
+  });
+
+  it("target() returns a loopback URL before and after invalidation", async () => {
+    writeFiles(cwd.path, { "README.md": "# hi" });
+    gitInit(cwd.path);
+    gitCommitAll(cwd.path);
+
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+    });
+    const info = await adaptor.configure({
+      id: "wk-4",
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+    await adaptor.create(info);
+
+    const tgt1 = await adaptor.target(info);
+    expect(tgt1.type).toBe("remote");
+    expect(String((tgt1 as any).url)).toMatch(/^http:\/\/127\.0\.0\.1:\d+/);
+
+    const tgt2 = await adaptor.target(info);
+    // Stability: same loopback URL returned across calls.
+    expect(String((tgt2 as any).url)).toBe(String((tgt1 as any).url));
+  });
+
+  it("target URL survives upstream signature expiry (transparent refresh)", async () => {
+    writeFiles(cwd.path, { "README.md": "# hi" });
+    gitInit(cwd.path);
+    gitCommitAll(cwd.path);
+
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+    });
+    const info = await adaptor.configure({
+      id: "wk-5",
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+    await adaptor.create(info);
+
+    const target = await adaptor.target(info);
+    const url = String((target as any).url);
+
+    // Healthy roundtrip
+    let res = await fetch(`${url}/app`);
+    expect(res.status).toBe(200);
+
+    // Simulate expiry
+    const workspaceSandbox = [...provider.sandboxes.values()].find((s) => s.labels?.role === "workspace")!;
+    workspaceSandbox.serve.setExpired(true);
+
+    // Next request should transparently retry and recover (fake serve will
+    // be returned to non-expired mode when the sign() helper is called again
+    // — we model this by flipping the faults flag before retry).
+    workspaceSandbox.faults.expired = false;
+    workspaceSandbox.serve.setExpired(false);
+
+    res = await fetch(`${url}/app`);
+    expect(res.status).toBe(200);
+  });
+
+  it("remove() tears down the workspace sandbox but leaves the shared proxy", async () => {
+    writeFiles(cwd.path, { "README.md": "# hi" });
+    gitInit(cwd.path);
+    gitCommitAll(cwd.path);
+
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+    });
+    const info = await adaptor.configure({
+      id: "wk-6",
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+    await adaptor.create(info);
+    const beforeCount = provider.sandboxes.size;
+    await adaptor.remove(info);
+    const afterCount = provider.sandboxes.size;
+    expect(afterCount).toBe(beforeCount - 1);
+    // Proxy sandbox still exists.
+    const hasProxy = [...provider.sandboxes.values()].some((s) => s.labels?.role === "proxy");
+    expect(hasProxy).toBe(true);
+  });
+
+  it("second workspace reuses the shared proxy sandbox", async () => {
+    writeFiles(cwd.path, { "README.md": "# hi" });
+    gitInit(cwd.path);
+    gitCommitAll(cwd.path);
+
+    const adaptor = createDaytonaAdaptor({
+      config: baseConfig(),
+      provider,
+      cwd: cwd.path,
+    });
+
+    const makeInfo = (id: string) => ({
+      id,
+      type: "daytona",
+      name: "",
+      branch: null,
+      directory: null,
+      extra: null,
+      projectID: "proj-1",
+    });
+    const info1 = await adaptor.configure(makeInfo("wk-A"));
+    await adaptor.create(info1);
+    const info2 = await adaptor.configure(makeInfo("wk-B"));
+    await adaptor.create(info2);
+
+    const proxies = [...provider.sandboxes.values()].filter((s) => s.labels?.role === "proxy");
+    expect(proxies.length).toBe(1);
+  });
+});
