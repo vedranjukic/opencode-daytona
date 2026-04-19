@@ -38,17 +38,17 @@ RUN --mount=type=cache,target=/root/.npm npm prune --omit=dev
 # ── Stage 2: runtime ───────────────────────────────────────────────────────
 FROM node:22-slim AS runtime
 
-# Run as non-root. UID/GID mirror Daytona's convention.
-RUN groupadd -r -g 1000 app && useradd -r -u 1000 -g 1000 -m app
+# node:22-slim already ships a `node` user at UID/GID 1000 — reuse it
+# rather than re-creating, which would collide.
 
 WORKDIR /srv/opencode-daytona-proxy
 COPY --from=build /src/package.json ./package.json
 COPY --from=build /src/dist ./dist
 COPY --from=build /src/node_modules ./node_modules
 COPY bin ./bin
-RUN chmod +x ./bin/proxy-server.mjs && chown -R app:app /srv/opencode-daytona-proxy
+RUN chmod +x ./bin/proxy-server.mjs && chown -R node:node /srv/opencode-daytona-proxy
 
-USER app
+USER node
 
 # Ports must match defaults in src/proxy/server.ts.
 EXPOSE 3000 9350
