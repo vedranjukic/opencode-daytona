@@ -4,14 +4,21 @@
  * `startLocalProxy` (per-workspace tunnel client).
  *
  * Order:
- *   1. If `/usr/local/bin/opencode-daytona-proxy` exists and is
- *      executable in the sandbox, use it. This is the pre-baked path
- *      from `images/proxy/Dockerfile` and `images/workspace/Dockerfile`.
+ *   1. If `/usr/local/bin/opencode-daytona-proxy` exists AND its sha256
+ *      matches the binary bundled with this plugin version, reuse it.
+ *      This is the pre-baked path from `images/proxy/Dockerfile` and
+ *      `images/workspace/Dockerfile`. Re-using saves a ~6MB SDK upload
+ *      per provision, but only when versions actually match — snapshots
+ *      baked before a plugin update would otherwise silently run a
+ *      different binary than the TS/Rust source the plugin ships,
+ *      causing subtle wire-protocol mismatches (e.g. CONNECT-first
+ *      framing regressions).
  *   2. Otherwise upload the matching arch's musl binary from the npm
  *      package's `bin/` directory to `~/.opencode-daytona/proxy` and
  *      `chmod +x` it.
  */
 
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
@@ -22,16 +29,23 @@ export const PREBAKED_BIN = "/usr/local/bin/opencode-daytona-proxy";
 type ArchKey = "linux-amd64" | "linux-arm64";
 
 export async function resolveProxyBinary(sandbox: SandboxInstance): Promise<string> {
-  const pre = await sandbox.process.executeCommand(
-    `test -x ${PREBAKED_BIN} && echo yes || echo no`,
-  );
-  if (pre.result?.trim() === "yes") return PREBAKED_BIN;
-
   const arch = await sandbox.process.executeCommand("uname -m");
   const machine = (arch.result || "").trim();
   const key = machineToKey(machine);
   const localPath = packageBinaryPath(key);
   const buf = await readFile(localPath);
+  const bundledSha = sha256Hex(buf);
+
+  // Probe the pre-baked binary: is it present, and does it match the
+  // version this plugin ships? If sha256sum isn't available in the
+  // snapshot (empty probe output) we treat the pre-baked copy as
+  // untrusted and fall through to upload — safer than running a
+  // possibly-wrong binary.
+  const probe = await sandbox.process.executeCommand(
+    `sh -c 'test -x ${PREBAKED_BIN} && sha256sum ${PREBAKED_BIN} 2>/dev/null | cut -d" " -f1 || true'`,
+  );
+  const preSha = (probe.result || "").trim();
+  if (preSha && preSha === bundledSha) return PREBAKED_BIN;
 
   // Resolve the user's writable home dynamically — different Daytona
   // snapshots run as different users (`daytona`, `node`, `root`, …). Fall
@@ -76,6 +90,10 @@ function machineToKey(machine: string): ArchKey {
   if (m === "x86_64" || m === "amd64") return "linux-amd64";
   if (m === "aarch64" || m === "arm64") return "linux-arm64";
   throw new Error(`unsupported sandbox arch: ${machine}`);
+}
+
+function sha256Hex(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
 }
 
 function packageBinaryPath(key: ArchKey): string {

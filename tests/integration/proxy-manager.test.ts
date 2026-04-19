@@ -81,8 +81,13 @@ describe("proxy/manager", () => {
     expect(cmd).toContain("export MITM_PROXY_PORT='\\''9340'\\''");
     expect(cmd).toContain("export PROXY_PORT='\\''3000'\\''");
     expect(cmd).toContain("export ADMIN_PORT='\\''9341'\\''");
-    // The binary is invoked inside a crash-loop.
-    expect(cmd).toMatch(/while true; do[\s\S]*opencode-daytona-proxy[\s\S]*done/);
+    // The binary is invoked inside a crash-loop. The path is either
+    // the pre-baked `/usr/local/bin/opencode-daytona-proxy` or the
+    // uploaded `$HOME/.opencode-daytona/proxy` fallback — both count
+    // so the regex allows either shape.
+    expect(cmd).toMatch(
+      /while true; do[\s\S]*(opencode-daytona-proxy|\.opencode-daytona\/proxy)[\s\S]*done/,
+    );
   });
 
   it("pushes keys + secrets post-start via the binary's push-config subcommand", async () => {
