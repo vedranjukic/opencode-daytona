@@ -15,8 +15,12 @@
       "import": "./dist/proxy/server.js"
     }
   },
+  "bin": {
+    "opencode-daytona-proxy": "./bin/proxy-server.mjs"
+  },
   "files": [
     "dist",
+    "bin",
     "README.md",
     "LICENSE"
   ],
