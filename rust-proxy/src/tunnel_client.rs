@@ -81,7 +81,7 @@ async fn handle_connection(
     let path = req.path.unwrap_or("/").to_string();
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(stream, &path, ws_url, domains).await
+        handle_connect(stream, &path, &buf[..n], ws_url, domains).await
     } else {
         // Absolute-URI HTTP proxy (plain http:// without CONNECT).
         handle_http(stream, &method, &path, &buf[..n], ws_url, domains).await
@@ -91,16 +91,23 @@ async fn handle_connection(
 async fn handle_connect(
     mut client: TcpStream,
     authority: &str,
+    initial_bytes: &[u8],
     ws_url: &str,
     domains: &HashSet<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (host, port) = parse_host_port(authority)?;
     if matches_any(&host, domains) {
         debug!(host = %host, "CONNECT via WS tunnel");
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        forward_via_ws(client, ws_url).await
+        // Forward the raw CONNECT request bytes through the tunnel FIRST
+        // so the shared proxy's MITM handler gets a proper CONNECT to
+        // parse. If we respond `200 Connection Established` locally
+        // here the MITM just sees the client's TLS ClientHello and
+        // `httparse` rejects it with `invalid token`.
+        //
+        // The MITM on the other side responds `200 Connection
+        // Established` back through the tunnel; we pipe that to the
+        // client unchanged.
+        forward_via_ws(client, ws_url, initial_bytes).await
     } else {
         debug!(host = %host, "CONNECT direct passthrough");
         let mut up = match TcpStream::connect((host.as_str(), port)).await {
@@ -143,46 +150,7 @@ async fn handle_http(
     let port = parsed.port().unwrap_or(80);
 
     if matches_any(&host, domains) {
-        // Tunnel the whole buffer + rest of the stream through WS.
-        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url).await?;
-        let (mut ws_sink, mut ws_rx) = ws_stream.split();
-        ws_sink
-            .send(Message::Binary(Bytes::copy_from_slice(raw)))
-            .await?;
-        let (mut client_read, mut client_write) = client.split();
-        let c2w = async {
-            let mut buf = vec![0u8; 65536];
-            loop {
-                match client_read.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if ws_sink
-                            .send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        };
-        let w2c = async {
-            while let Some(msg) = ws_rx.next().await {
-                match msg {
-                    Ok(Message::Binary(data)) => {
-                        if client_write.write_all(&data).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Message::Close(_)) | Err(_) => break,
-                    _ => {}
-                }
-            }
-        };
-        tokio::select! { _ = c2w => {}, _ = w2c => {} };
-        Ok(())
+        forward_via_ws(client, ws_url, raw).await
     } else {
         // Direct: connect to upstream, replay buffer, pipe.
         let mut up = TcpStream::connect((host.as_str(), port)).await?;
@@ -192,17 +160,27 @@ async fn handle_http(
     }
 }
 
-/// Bridge a fully-connected client TCP stream to a WebSocket tunnel. The
-/// client is past CONNECT 200 at this point — it's about to start sending
-/// the ClientHello / HTTP request directly.
+/// Open a WebSocket tunnel and pipe bytes bidirectionally with the
+/// client TCP stream. `initial_bytes` is sent first on the WS side —
+/// used to forward the client's already-consumed CONNECT request (or
+/// the initial chunk of a plain-HTTP request) so the far end sees a
+/// proper HTTP request on the wire.
 async fn forward_via_ws(
     mut client: TcpStream,
     ws_url: &str,
+    initial_bytes: &[u8],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (ws_stream, response) = tokio_tungstenite::connect_async(ws_url).await?;
     debug!(status = %response.status(), "tunnel WS connected");
 
     let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+    if !initial_bytes.is_empty() {
+        ws_sink
+            .send(Message::Binary(Bytes::copy_from_slice(initial_bytes)))
+            .await?;
+    }
+
     let (mut client_read, mut client_write) = client.split();
 
     let c2w = async {
