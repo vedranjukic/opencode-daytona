@@ -70,8 +70,8 @@ describe("adaptor/buildSandboxEnv", () => {
       config: baseCfg,
       proxy: baseProxy,
     });
-    expect(env.ANTHROPIC_BASE_URL).toBe("https://llm.proxy/llm-proxy/anthropic");
-    expect(env.OPENAI_BASE_URL).toBe("https://llm.proxy/llm-proxy/openai");
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://llm.proxy/llm-proxy/anthropic/v1");
+    expect(env.OPENAI_BASE_URL).toBe("https://llm.proxy/llm-proxy/openai/v1");
   });
 
   it("points NODE_EXTRA_CA_CERTS at the uploaded CA path", () => {

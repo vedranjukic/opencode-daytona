@@ -32,6 +32,10 @@ import { shellEscape } from "../runtime/shell.js";
 
 const SUPERVISOR_SESSION = "proxy-server";
 
+function generateAdminToken(): string {
+  return `oc-proxy-${randomBytes(24).toString("hex")}`;
+}
+
 export interface ProxyEndpoints {
   /** Public HTTPS URL of the LLM reverse-proxy (signed preview URL). */
   llmProxyUrl: string;
@@ -72,15 +76,28 @@ export class ProxyManager {
   private readonly opts: ProxyManagerOptions;
   private inflight: Promise<ProxyEndpoints> | null = null;
   private current: { sandbox: SandboxInstance; endpoints: ProxyEndpoints } | null = null;
-  private readonly adminToken: string;
+  /**
+   * Bearer token for `/admin/*` + `/llm-proxy/*` auth. Not generated up
+   * front: `doEnsure()` recovers the existing sandbox's `PROXY_AUTH_TOKEN`
+   * env var on re-attach, and only generates a fresh token when
+   * provisioning a brand-new sandbox. Persisting it this way means host-
+   * process restarts don't invalidate the running binary's token.
+   */
+  private adminToken: string | null = null;
 
   constructor(opts: ProxyManagerOptions) {
     this.opts = { bootstrap: true, ...opts };
-    this.adminToken = `oc-proxy-${randomBytes(24).toString("hex")}`;
   }
 
-  /** Bearer token for LLM-proxy + admin auth. Stable for the manager lifetime. */
+  /**
+   * Bearer token for LLM-proxy + admin auth. Only available after
+   * `ensureRunning()` has resolved. Throws before then to prevent
+   * callers from sampling an undefined value.
+   */
   get token(): string {
+    if (!this.adminToken) {
+      throw new Error("ProxyManager.token accessed before ensureRunning()");
+    }
     return this.adminToken;
   }
 
@@ -126,7 +143,7 @@ export class ProxyManager {
     // don't leak it to anything watching processes on the sandbox.
     const res = await sandbox.process.executeCommand(
       [
-        `PROXY_AUTH_TOKEN=${shellEscape(this.adminToken)}`,
+        `PROXY_AUTH_TOKEN=${shellEscape(this.token)}`,
         `ADMIN_PORT=${ADMIN_PORT}`,
         shellEscape(binaryPath),
         `push-config`,
@@ -156,12 +173,21 @@ export class ProxyManager {
 
     let sandbox: SandboxInstance;
     if (!existing) {
+      // First-time provisioning: mint a fresh token and bake it into the
+      // sandbox's env so subsequent host restarts can recover it.
+      this.adminToken = generateAdminToken();
       sandbox = await this.provision(ca);
     } else {
       sandbox = existing;
       if (existing.state === "stopped") {
         await existing.start();
       }
+      // Recover the token from the running sandbox's env. It was baked
+      // in at `provision()` time on first run; reading it here avoids
+      // the 401 loop when the host process is restarted and a fresh
+      // random token would no longer match the running binary's.
+      this.adminToken =
+        (await this.recoverAdminToken(sandbox)) ?? generateAdminToken();
     }
 
     const endpoints = await this.resolveEndpoints(sandbox, ca);
@@ -227,7 +253,7 @@ done
     return {
       CA_CERT_PEM: ca.certPem,
       CA_KEY_PEM: ca.keyPem,
-      PROXY_AUTH_TOKEN: this.adminToken,
+      PROXY_AUTH_TOKEN: this.token,
       MITM_PROXY_PORT: String(MITM_PORT),
       MITM_LISTEN_HOST: "127.0.0.1",
       PROXY_PORT: String(LLM_PORT),
@@ -252,6 +278,28 @@ done
     throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
   }
 
+  /**
+   * Read `PROXY_AUTH_TOKEN` from the running sandbox's environment so a
+   * fresh host-process can re-attach to a pre-existing shared proxy
+   * without invalidating its admin auth. Returns `null` on any failure
+   * (empty output, non-zero exit, stripped env, etc.) — callers fall
+   * back to minting a new token, which only works against fresh sandboxes.
+   */
+  private async recoverAdminToken(
+    sandbox: SandboxInstance,
+  ): Promise<string | null> {
+    try {
+      const res = await sandbox.process.executeCommand(
+        `printenv PROXY_AUTH_TOKEN`,
+      );
+      if ((res.exitCode ?? 0) !== 0) return null;
+      const token = (res.result ?? "").trim();
+      return token.length > 0 ? token : null;
+    } catch {
+      return null;
+    }
+  }
+
   private async findExisting(): Promise<SandboxInstance | null> {
     const list = await this.opts.provider.list();
     for (const sbx of list) {
@@ -272,7 +320,7 @@ done
     const envVars: Record<string, string> = {
       CA_CERT_PEM: ca.certPem,
       CA_KEY_PEM: ca.keyPem,
-      PROXY_AUTH_TOKEN: this.adminToken,
+      PROXY_AUTH_TOKEN: this.token,
       MITM_PROXY_PORT: String(MITM_PORT),
       PROXY_PORT: String(LLM_PORT),
       ADMIN_PORT: String(ADMIN_PORT),
@@ -310,7 +358,7 @@ done
       // `buildSandboxEnv`. World-writable so unprivileged sandbox users
       // (e.g. `daytona` on `apex-default:*`) can always place it.
       caCertPath: "/tmp/opencode-daytona-ca.pem",
-      adminToken: this.adminToken,
+      adminToken: this.token,
     };
   }
 }

@@ -135,4 +135,34 @@ describe("proxy/manager", () => {
     const b = await mgr.ensureRunning();
     expect(a.caCertPem).toBe(b.caCertPem);
   });
+
+  it(
+    "recovers PROXY_AUTH_TOKEN from an existing sandbox on host restart " +
+      "(fresh manager re-attach) so /admin/config pushes still authenticate",
+    async () => {
+      // First run: provision the sandbox and capture its token.
+      mgr = new ProxyManager({ provider, config: cfg });
+      const first = await mgr.ensureRunning();
+      await mgr.shutdown();
+
+      // Simulate a host restart: brand-new manager, same provider (so
+      // findExisting() returns the already-provisioned proxy sandbox).
+      mgr = new ProxyManager({ provider, config: cfg });
+      const second = await mgr.ensureRunning();
+
+      expect(second.adminToken).toBe(first.adminToken);
+
+      // And the push-config invocation uses the RECOVERED token, not a
+      // fresh random one — which is the whole point: the running binary
+      // inside the sandbox only knows the original token.
+      const sbx = [...provider.sandboxes.values()].find(
+        (s) => s.labels?.role === "proxy",
+      )!;
+      const pushCmds = sbx.execLog.filter((c) => c.includes("push-config"));
+      expect(pushCmds.length).toBeGreaterThanOrEqual(2);
+      for (const cmd of pushCmds) {
+        expect(cmd).toContain(`PROXY_AUTH_TOKEN='${first.adminToken}'`);
+      }
+    },
+  );
 });

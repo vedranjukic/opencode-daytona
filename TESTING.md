@@ -194,7 +194,7 @@ Expected output:
 
 - A Daytona-style hostname (not your laptop)
 - `/home/daytona/workspace` as cwd
-- `ANTHROPIC_BASE_URL=<proxy URL>/llm-proxy/anthropic`
+- `ANTHROPIC_BASE_URL=<proxy URL>/llm-proxy/anthropic/v1`
 - `ANTHROPIC_API_KEY=oc-proxy-…` (the PROXY_AUTH_TOKEN — the real key
   never leaves the shared proxy sandbox)
 - `HTTPS_PROXY=http://127.0.0.1:9339` (the in-workspace Rust proxy)

@@ -180,6 +180,17 @@ export class FakeSandbox implements SandboxInstance {
       if (/\/dev\/tcp\//.test(command)) {
         return { result: "", exitCode: 0 };
       }
+      const printenvMatch = /^printenv\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(
+        command.trim(),
+      );
+      if (printenvMatch) {
+        const key = printenvMatch[1]!;
+        const value = this.snap.envVars[key];
+        return {
+          result: value != null ? `${value}\n` : "",
+          exitCode: value != null ? 0 : 1,
+        };
+      }
       return { result: "", exitCode: 0 };
     },
     createSession: async (sessionId: string) => {

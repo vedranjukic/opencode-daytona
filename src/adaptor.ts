@@ -373,12 +373,19 @@ export function buildSandboxEnv(p: BuildEnvParams): Record<string, string> {
   // the placeholder value; the SHARED proxy's `/llm-proxy/*` route
   // checks it matches `PROXY_AUTH_TOKEN` (our adminToken) and then
   // swaps in the real key server-side.
+  //
+  // The `/v1` suffix is mandatory: opencode's providers use the AI SDK
+  // (`@ai-sdk/anthropic`, `@ai-sdk/openai`) which hits the baseURL with
+  // relative paths like `/messages` and `/chat/completions` — i.e. the
+  // baseURL *must* already include the API version segment. Without it,
+  // the rust proxy would forward `/messages` to `api.anthropic.com`
+  // which 404s on Cloudflare ("404 page not found").
   if (p.config.providers.anthropic) {
-    env.ANTHROPIC_BASE_URL = `${llmBase}/llm-proxy/anthropic`;
+    env.ANTHROPIC_BASE_URL = `${llmBase}/llm-proxy/anthropic/v1`;
     env.ANTHROPIC_API_KEY = p.proxy.adminToken;
   }
   if (p.config.providers.openai) {
-    env.OPENAI_BASE_URL = `${llmBase}/llm-proxy/openai`;
+    env.OPENAI_BASE_URL = `${llmBase}/llm-proxy/openai/v1`;
     env.OPENAI_API_KEY = p.proxy.adminToken;
   }
 
