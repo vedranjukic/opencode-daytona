@@ -6,6 +6,7 @@ describe("config", () => {
   beforeEach(() => {
     saved.DAYTONA_API_KEY = process.env.DAYTONA_API_KEY;
     saved.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+    saved.GITHUB_TOKEN = process.env.GITHUB_TOKEN;
   });
   afterEach(() => {
     for (const [k, v] of Object.entries(saved)) {
@@ -75,5 +76,36 @@ describe("config", () => {
         },
       }),
     ).toThrow();
+  });
+
+  it("falls back to process.env.GITHUB_TOKEN when git.githubToken is unset", () => {
+    process.env.GITHUB_TOKEN = "ghp_from_env";
+    const cfg = loadConfig({ daytona: { api: { key: "k" } } });
+    expect(cfg.daytona.git.githubToken).toBe("ghp_from_env");
+  });
+
+  it("falls back to process.env.GITHUB_TOKEN when {env:GITHUB_TOKEN} resolves to empty", () => {
+    process.env.GITHUB_TOKEN = "ghp_real";
+    // Simulate a config with an unresolved placeholder by clearing env
+    // before `resolveEnvPlaceholders` runs. Easiest: pre-resolve to ""
+    // manually to model the edge case.
+    const cfg = loadConfig({
+      daytona: { api: { key: "k" }, git: { githubToken: "" } },
+    });
+    expect(cfg.daytona.git.githubToken).toBe("ghp_real");
+  });
+
+  it("leaves git.githubToken undefined when neither config nor env is set", () => {
+    delete process.env.GITHUB_TOKEN;
+    const cfg = loadConfig({ daytona: { api: { key: "k" } } });
+    expect(cfg.daytona.git.githubToken).toBeUndefined();
+  });
+
+  it("preserves an explicit git.githubToken even when env is also set", () => {
+    process.env.GITHUB_TOKEN = "ghp_env_value";
+    const cfg = loadConfig({
+      daytona: { api: { key: "k" }, git: { githubToken: "ghp_explicit" } },
+    });
+    expect(cfg.daytona.git.githubToken).toBe("ghp_explicit");
   });
 });

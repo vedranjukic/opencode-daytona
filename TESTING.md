@@ -120,6 +120,9 @@ docker push <registry>/<org>/opencode-daytona-proxy:latest
           "anthropic": { "apiKey": "{env:ANTHROPIC_API_KEY}" }
         },
         "secrets": [],
+        "git": {
+          "githubToken": "{env:GITHUB_TOKEN}"
+        },
         "sync": {
           "extraIgnore": [],
           "forceSync": []
@@ -140,6 +143,11 @@ proxy base URL; the MITM + LLM proxy sandbox does the real swap.
 ```bash
 export DAYTONA_API_KEY=dtn-...
 export ANTHROPIC_API_KEY=sk-ant-...
+
+# Optional: enables cloning/pushing private GitHub repos and `gh` from
+# inside the sandbox. Set either here or via daytona.git.githubToken in
+# opencode.jsonc. The real value never reaches the sandbox.
+export GITHUB_TOKEN=ghp_...
 ```
 
 ## 7. Run OpenCode in serve + attach mode

@@ -71,6 +71,20 @@ export const DaytonaSectionSchema = z
       })
       .default({}),
     secrets: z.array(SecretSchema).default([]),
+    git: z
+      .object({
+        /**
+         * Personal access token used to authenticate the sandbox when
+         * cloning / pushing to private GitHub repos and when calling
+         * `api.github.com` (e.g. from `gh`). Normally supplied as
+         * `"{env:GITHUB_TOKEN}"` so it never lives on disk. If left
+         * unset, `loadConfig` falls back to `process.env.GITHUB_TOKEN`.
+         * The real value never reaches the sandbox — it's injected by
+         * the shared MITM proxy, while the workspace sees a placeholder.
+         */
+        githubToken: z.string().optional(),
+      })
+      .default({}),
     sync: z
       .object({
         extraIgnore: z.array(z.string()).default([]),
@@ -133,6 +147,13 @@ export function loadConfig(raw: unknown): DaytonaPluginConfig {
     throw new Error(
       `opencode-daytona: invalid config\n  - ${issues.join("\n  - ")}`,
     );
+  }
+  // Implicit env fallback for GITHUB_TOKEN: users who already export the
+  // variable shouldn't need to touch opencode.jsonc. An empty string from
+  // an unset `{env:GITHUB_TOKEN}` placeholder is treated as "not set" so
+  // the fallback still kicks in.
+  if (!result.data.daytona.git.githubToken && process.env.GITHUB_TOKEN) {
+    result.data.daytona.git.githubToken = process.env.GITHUB_TOKEN;
   }
   return result.data;
 }

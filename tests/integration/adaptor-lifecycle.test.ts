@@ -14,6 +14,7 @@ function baseConfig(overrides: Partial<DaytonaPluginConfig["daytona"]> = {}): Da
       proxy: { sandboxName: "opencode-proxy-test", snapshot: "proxy:latest", autoStopMinutes: 60 },
       providers: { anthropic: { apiKey: "real-a" }, openai: { apiKey: "real-o" } },
       secrets: [],
+      git: {},
       sync: { extraIgnore: [], forceSync: [] },
       ...overrides,
     },

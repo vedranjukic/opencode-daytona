@@ -14,6 +14,7 @@ const cfg: DaytonaPluginConfig["daytona"] = {
   secrets: [
     { name: "STRIPE", domain: "api.stripe.com", authType: "bearer", value: "sk_real" },
   ],
+  git: {},
   sync: { extraIgnore: [], forceSync: [] },
 };
 

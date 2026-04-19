@@ -11,6 +11,7 @@ const baseCfg: DaytonaPluginConfig["daytona"] = {
     openai: { apiKey: "real-openai" },
   },
   secrets: [],
+  git: {},
   sync: { extraIgnore: [], forceSync: [] },
 };
 
@@ -90,5 +91,26 @@ describe("adaptor/buildSandboxEnv", () => {
       proxy: baseProxy,
     });
     expect(env.OPENCODE_AUTH_CONTENT).toBeUndefined();
+  });
+
+  it("injects a GITHUB_TOKEN placeholder when a github.com secret is configured", () => {
+    const env = buildSandboxEnv({
+      workspaceId: "wk-1",
+      config: {
+        ...baseCfg,
+        secrets: [
+          {
+            name: "GITHUB_TOKEN",
+            domain: "github.com",
+            authType: "basic",
+            value: "x-access-token:ghp_real",
+          },
+        ],
+      },
+      proxy: baseProxy,
+    });
+    expect(env.GITHUB_TOKEN).toBeDefined();
+    expect(env.GITHUB_TOKEN).not.toContain("ghp_real");
+    expect(env.GITHUB_TOKEN).toContain("placeholder");
   });
 });

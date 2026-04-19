@@ -70,6 +70,9 @@ Edit `.opencode/opencode.jsonc` (or wherever your OpenCode config lives):
         "value": "{env:STRIPE_KEY}"
       }
     ],
+    "git": {
+      "githubToken": "{env:GITHUB_TOKEN}"
+    },
     "sync": {
       "extraIgnore": ["coverage/", ".cache/"],
       "forceSync": ["node_modules/some-patched-pkg/"]
@@ -96,6 +99,7 @@ base URL.
 | `proxy.autoStopMinutes`   | no       | Proxy sandbox auto-stop after idle minutes.                                                        |
 | `providers.<name>.apiKey` | no       | Real provider key. Never leaves the host/proxy.                                                    |
 | `secrets[]`               | no       | User-defined secrets injected into outbound HTTPS by the MITM proxy.                               |
+| `git.githubToken`         | no       | GitHub PAT used to clone/push private repos and call `api.github.com`. Falls back to `process.env.GITHUB_TOKEN`. Never reaches the sandbox — the MITM injects it on the wire. |
 | `sync.extraIgnore`        | no       | Additional ignore patterns appended to the built-in list.                                          |
 | `sync.forceSync`          | no       | Negated patterns — always ship these even if other rules would ignore them.                        |
 
@@ -112,6 +116,33 @@ target/  bin/  vendor/  .gradle/
 ```
 
 `.env.example` is always kept.
+
+### Private GitHub repositories
+
+To clone/push private repos and call `api.github.com` from inside the
+sandbox (including via `gh`), provide a personal access token one of
+two ways:
+
+- **Environment (simplest)**: export `GITHUB_TOKEN` on the host running
+  `opencode`. The plugin picks it up automatically if
+  `daytona.git.githubToken` is unset.
+- **Config**: set `daytona.git.githubToken` (usually as `"{env:GITHUB_TOKEN}"`)
+  in `opencode.jsonc`.
+
+When a token is configured, the plugin synthesizes two `basic`-auth
+secrets for `github.com` and `api.github.com` with value
+`x-access-token:<PAT>` — the canonical form GitHub accepts for
+PAT-over-HTTPS. The real token stays on the shared proxy; the workspace
+sandbox only sees a `GITHUB_TOKEN` placeholder. Any `Authorization`
+header the workspace sends to those domains is stripped and replaced by
+the MITM, so `git clone`, `git push`/`pull`, and `gh` all work without
+the PAT ever living on disk in the sandbox.
+
+Fine-grained PATs and GitHub App installation tokens work the same way
+since they're also accepted as `x-access-token:<token>` over HTTPS
+basic. If you declare your own `secrets[]` entry for `github.com` or
+`api.github.com`, your entry wins — the synthesizer skips domains you
+have claimed.
 
 ## Use
 
@@ -205,7 +236,7 @@ preserved; each provided sub-field is wholesale replaced. Sending
 ## Testing
 
 ```
-npm test           # 54 unit + integration tests (in-memory fake provider)
+npm test           # 56 unit + integration tests (in-memory fake provider)
 npm run test:rust  # 25 Rust unit + integration tests
 
 # Real Daytona round-trip — needs both env vars set:
@@ -238,9 +269,6 @@ npm run build:all     # both in sequence
 
 ## Limitations (v1)
 
-- Only the Daytona provider is supported. Docker / Apple Container / Local
-  are deferred.
-- Workspace forking (`from` argument) is not yet supported by OpenCode.
 - `.git/opencode` is written manually; OpenCode will automate this
   upstream in a future release.
 

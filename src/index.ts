@@ -81,6 +81,7 @@ function stubConfig(): DaytonaPluginConfig {
       },
       providers: {},
       secrets: [],
+      git: {},
       sync: { extraIgnore: [], forceSync: [] },
     },
   };

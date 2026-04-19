@@ -16,6 +16,7 @@ import {
   TargetManager,
 } from "./target/index.js";
 import { getOrigin, getCurrentBranch } from "./sync/git-sync.js";
+import { synthesizeGithubSecrets } from "./github-auth.js";
 import { seedCode, type Transport } from "./sync/index.js";
 import { initWorkspace, OC_PORT, WORKSPACE_ROOT } from "./runtime/workspace-init.js";
 import { startLocalProxy, TUNNEL_CLIENT_PORT } from "./runtime/proxy-bootstrap.js";
@@ -68,7 +69,20 @@ interface WorkspaceExtra {
 export function createDaytonaAdaptor(
   opts: CreateDaytonaAdaptorOptions,
 ): WorkspaceAdaptor & { dispose: () => Promise<void> } {
-  const cfg = opts.config.daytona;
+  // Expand `secrets` with synthesized GitHub entries when a PAT is
+  // configured. All downstream consumers (ProxyManager.pushConfig,
+  // buildSandboxEnv, startLocalProxy) read from `cfg.secrets`, so this
+  // single splice wires up env placeholder, tunnel routing, and MITM
+  // injection in one shot. User-declared entries for the same domain
+  // are preserved — the synthesizer skips domains they've claimed.
+  const baseCfg = opts.config.daytona;
+  const cfg: DaytonaPluginConfig["daytona"] = {
+    ...baseCfg,
+    secrets: [
+      ...baseCfg.secrets,
+      ...synthesizeGithubSecrets(baseCfg.git?.githubToken, baseCfg.secrets),
+    ],
+  };
   const provider = opts.provider;
   const targetMgr = opts.targetManager ?? new TargetManager();
   const proxyMgr =
