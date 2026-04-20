@@ -137,6 +137,18 @@ export interface ExecResult {
 
 export class SshClient {
   private readonly sandbox: SandboxInstance;
+  /** Sandbox id used as the ssh-config Host alias (`daytona-<id>`). */
+  get sandboxId(): string {
+    return this.sandbox.id;
+  }
+  /** The Host alias this client authenticates against. */
+  get hostAlias(): string {
+    return `daytona-${this.sandbox.id}`;
+  }
+  /** Absolute path to the managed ssh_config (only valid after first access). */
+  get configPathIfReady(): string | null {
+    return this.configPath;
+  }
   private readonly grantMinutes: number;
   private readonly refreshSkewSecs: number;
   private readonly cacheDir: string;

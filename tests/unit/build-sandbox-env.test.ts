@@ -13,6 +13,13 @@ const baseCfg: DaytonaPluginConfig["daytona"] = {
   secrets: [],
   git: {},
   sync: { extraIgnore: [], forceSync: [] },
+  worktree: {
+    syncMode: "on-demand",
+    syncIntervalMs: 5000,
+        seedGit: "auto",
+    autoPullOnRemove: true,
+    removeOnWorkspaceRemove: false,
+  },
 };
 
 const baseProxy = {

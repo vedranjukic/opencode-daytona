@@ -1,12 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { join } from "node:path";
-import { readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { FakeSandboxProvider } from "../fixtures/fake-sandbox.js";
 import { createDaytonaAdaptor } from "../../src/adaptor.js";
 import { makeTmpDir, writeFiles, gitInit, gitCommitAll } from "../fixtures/tmp-cwd.js";
 import type { DaytonaPluginConfig } from "../../src/config.js";
 
-function baseConfig(overrides: Partial<DaytonaPluginConfig["daytona"]> = {}): DaytonaPluginConfig {
+function baseConfig(
+  worktreeRoot: string,
+  overrides: Partial<DaytonaPluginConfig["daytona"]> = {},
+): DaytonaPluginConfig {
   return {
     daytona: {
       api: { key: "k", url: "https://app.daytona.io/api" },
@@ -16,6 +18,19 @@ function baseConfig(overrides: Partial<DaytonaPluginConfig["daytona"]> = {}): Da
       secrets: [],
       git: {},
       sync: { extraIgnore: [], forceSync: [] },
+      worktree: {
+        // Scope worktrees under the per-test tmpdir so nothing leaks
+        // into the user's real `~/.local/share/opencode/worktree/`.
+        root: worktreeRoot,
+        syncMode: "on-demand",
+        syncIntervalMs: 5000,
+        // These lifecycle tests don't exercise git-seeding. Default to
+        // "none" so no ls-remote probe / bundle pipeline runs against
+        // the fake origin URLs in these fixtures.
+        seedGit: "none",
+        autoPullOnRemove: true,
+        removeOnWorkspaceRemove: true,
+      },
       ...overrides,
     },
   };
@@ -24,15 +39,21 @@ function baseConfig(overrides: Partial<DaytonaPluginConfig["daytona"]> = {}): Da
 describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
   let provider: FakeSandboxProvider;
   let cwd: ReturnType<typeof makeTmpDir>;
+  let wtRoot: ReturnType<typeof makeTmpDir>;
+  let pendingDir: ReturnType<typeof makeTmpDir>;
 
   beforeEach(() => {
     provider = new FakeSandboxProvider();
     cwd = makeTmpDir();
+    wtRoot = makeTmpDir("opencode-daytona-wtroot-");
+    pendingDir = makeTmpDir("opencode-daytona-pending-");
   });
 
   afterEach(async () => {
     await provider.shutdown();
     cwd.cleanup();
+    wtRoot.cleanup();
+    pendingDir.cleanup();
   });
 
   it("configure() populates name, branch, and extra", async () => {
@@ -41,8 +62,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     gitCommitAll(cwd.path);
 
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,
@@ -60,16 +82,24 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     });
 
     expect(info.name).toBeTruthy();
-    expect(info.directory).toBeNull();
+    // A git-backed workspace stamps the reserved worktree path onto
+    // `info.directory` so opencode treats it as the on-disk home and
+    // users can open it in an editor independently of the sandbox.
+    expect(info.directory).toMatch(/opencode-daytona-wtroot-/);
+    expect(info.directory).toContain("/proj-1/");
+    expect(info.branch).toMatch(/^opencode\//);
     expect((info.extra as any).workspaceID).toBe("wk-1");
-    expect((info.extra as any).seedStrategy).toBe("git");
+    expect((info.extra as any).seedStrategy).toBe("worktree");
+    expect((info.extra as any).worktreeDirectory).toBe(info.directory);
+    expect((info.extra as any).worktreeBranch).toBe(info.branch);
   });
 
-  it("configure() on non-git cwd picks rsync strategy", async () => {
+  it("configure() on non-git cwd falls back to rsync-cwd (no worktree)", async () => {
     writeFiles(cwd.path, { "index.js": "console.log(1)" });
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,
@@ -83,8 +113,11 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
       extra: null,
       projectID: "proj-1",
     });
-    expect((info.extra as any).seedStrategy).toBe("rsync");
-    expect((info.extra as any).gitOrigin).toBeNull();
+    expect((info.extra as any).seedStrategy).toBe("rsync-cwd");
+    expect((info.extra as any).worktreeDirectory).toBeNull();
+    expect((info.extra as any).worktreeBranch).toBeNull();
+    expect(info.directory).toBeNull();
+    expect(info.branch).toBeNull();
   });
 
   it("create() provisions workspace sandbox, seeds code, writes .git/opencode", async () => {
@@ -93,8 +126,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     gitCommitAll(cwd.path);
 
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,
@@ -142,8 +176,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     gitCommitAll(cwd.path);
 
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,
@@ -174,8 +209,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     gitCommitAll(cwd.path);
 
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,
@@ -218,8 +254,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     gitCommitAll(cwd.path);
 
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,
@@ -236,6 +273,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     await adaptor.create(info);
     const beforeCount = provider.sandboxes.size;
     await adaptor.remove(info);
+    // remove() is fire-and-forget; wait for the background teardown
+    // to actually complete before asserting on sandbox count.
+    await adaptor.drainRemovals();
     const afterCount = provider.sandboxes.size;
     expect(afterCount).toBe(beforeCount - 1);
     // Proxy sandbox still exists.
@@ -249,8 +289,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     gitCommitAll(cwd.path);
 
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,
@@ -290,8 +331,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     };
 
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,
@@ -317,8 +359,9 @@ describe("adaptor lifecycle (integration with FakeSandboxProvider)", () => {
     gitCommitAll(cwd.path);
 
     const adaptor = createDaytonaAdaptor({
-      config: baseConfig(),
+      config: baseConfig(wtRoot.path),
       provider,
+      pendingRemovalsDir: pendingDir.path,
       cwd: cwd.path,
       seedTransport: "sdk",
       skipLocalProxy: true,

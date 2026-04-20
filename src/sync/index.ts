@@ -1,9 +1,17 @@
 /**
  * Code seeding entry point.
  *
- * `seedCode` orchestrates the two strategies described in the plan:
- *   - `git`  : let the sandbox clone the origin, then overlay local diff.
- *   - `rsync`: ship the entire cwd filtered through the ignore ruleset.
+ * `seedCode` pushes a single `sourceRoot` directory into the sandbox's
+ * workspace root, filtered through the ignore ruleset. The adaptor is
+ * responsible for choosing `sourceRoot`:
+ *   - git repos: a freshly-created local worktree (see `./worktree.ts`)
+ *     which already holds HEAD + dirty overlay in one consistent tree.
+ *   - non-git: the user's cwd itself.
+ *
+ * Seeding is now always a simple one-way push. The in-sandbox
+ * `git clone` path has been removed: every commit the sandbox might
+ * need comes across via the local worktree, and the worktree is what
+ * receives sandbox-side changes back on pull-down.
  *
  * The transport is selected based on detected local capabilities
  * (`ssh`, `rsync`) with the SDK file-upload path as an always-available
@@ -14,7 +22,6 @@ import { readFileSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
 import { readdir } from "node:fs/promises";
 import { buildFilterRules, type IgnoreConfig } from "./ignore.js";
-import { getDirtyAndUntracked } from "./git-sync.js";
 import { SshClient, SshUnavailableError, detectCapabilities } from "../ssh/client.js";
 import { rsyncOverSsh, tarPipeOverSsh } from "./ssh-upload.js";
 import type { SandboxInstance } from "../providers/types.js";
@@ -22,13 +29,15 @@ import type { SandboxInstance } from "../providers/types.js";
 export type Transport = "auto" | "rsync-ssh" | "tar-ssh" | "sdk";
 
 export interface SeedParams {
-  cwd: string;
+  /**
+   * Directory to push into the sandbox. For git-backed workspaces this
+   * is the local worktree (already populated with HEAD + dirty
+   * overlay); for non-git this is the user's raw cwd.
+   */
+  sourceRoot: string;
   sandbox: SandboxInstance;
-  strategy: "git" | "rsync";
-  gitOrigin: string | null;
   ignore: IgnoreConfig;
   remoteRoot: string;
-  branch?: string | null;
   /** Defaults to "auto". */
   transport?: Transport;
   /** Reuse an existing SshClient (so it shares the ControlMaster). */
@@ -39,25 +48,7 @@ export async function seedCode(params: SeedParams): Promise<void> {
   const rules = buildFilterRules(params.ignore);
   const transport = await pickTransport(params);
 
-  // If git strategy, kick off clone first. The sandbox git helper handles
-  // auth-less public clones; private repos fall through to local rsync of
-  // the whole tree (which preserves .git metadata and commits).
-  if (params.strategy === "git" && params.gitOrigin) {
-    await params.sandbox.git.clone(
-      params.gitOrigin,
-      params.remoteRoot,
-      params.branch ?? undefined,
-    );
-    const dirty = getDirtyAndUntracked(params.cwd).filter((p) =>
-      rules.shouldInclude(p),
-    );
-    if (dirty.length === 0) return;
-    await pushFiles(params, transport, dirty, rules.toRsyncFilter());
-    return;
-  }
-
-  // rsync strategy: enumerate cwd minus ignores, push everything.
-  const allFiles = await enumerateFiles(params.cwd);
+  const allFiles = await enumerateFiles(params.sourceRoot);
   const included = allFiles.filter((p) => rules.shouldInclude(p));
   if (included.length === 0) return;
   await pushFiles(params, transport, included, rules.toRsyncFilter());
@@ -84,14 +75,14 @@ async function pushFiles(
     try {
       if (transport === "rsync-ssh") {
         await rsyncOverSsh(ssh, {
-          localRoot: p.cwd,
+          localRoot: p.sourceRoot,
           remoteRoot: p.remoteRoot,
           filterBody,
           filesFrom: files,
         });
       } else {
         await tarPipeOverSsh(ssh, {
-          localRoot: p.cwd,
+          localRoot: p.sourceRoot,
           remoteRoot: p.remoteRoot,
           filesFrom: files,
         });
@@ -106,7 +97,7 @@ async function pushFiles(
   }
 
   // SDK fallback: upload each file individually.
-  await uploadViaSdk(p.sandbox, p.cwd, p.remoteRoot, files);
+  await uploadViaSdk(p.sandbox, p.sourceRoot, p.remoteRoot, files);
 }
 
 async function uploadViaSdk(

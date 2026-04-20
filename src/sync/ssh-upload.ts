@@ -33,8 +33,18 @@ export async function rsyncOverSsh(ssh: SshClient, p: RsyncUploadParams): Promis
     const filterPath = join(tmp, "filter");
     writeFileSync(filterPath, p.filterBody);
 
+    // `--partial` + `--partial-dir`: resume a large file's transfer on
+    //   the next run instead of deleting the half-written file. The
+    //   companion pull-back rsync uses the same flags so both
+    //   directions are interruption-safe (important if the host sleeps
+    //   or drops connection mid-seed of a big repo).
+    // `--timeout=60`: bail fast on a stalled connection; the caller's
+    //   retry / next-tick logic takes over.
     const args = [
       "-aHAX",
+      "--partial",
+      "--partial-dir=.opencode-partial",
+      "--timeout=60",
       "--delete-excluded",
       "--compress-level=1",
       `--filter=. ${filterPath}`,
@@ -49,7 +59,7 @@ export async function rsyncOverSsh(ssh: SshClient, p: RsyncUploadParams): Promis
     await ssh.exec(`mkdir -p ${shellEscape(p.remoteRoot)}`);
 
     const trailing = p.localRoot.endsWith("/") ? p.localRoot : p.localRoot + "/";
-    args.push(trailing, `daytona-${(ssh as any).sandbox.id}:${p.remoteRoot}/`);
+    args.push(trailing, `${ssh.hostAlias}:${p.remoteRoot}/`);
 
     const res = await ssh.rsync(args);
     if (res.code !== 0) {

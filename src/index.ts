@@ -73,6 +73,8 @@ function stubConfig(): DaytonaPluginConfig {
       workspace: {
         snapshot: "opencode-default:latest",
         root: "/home/daytona/workspace",
+        autoStopMinutes: 60,
+        autoArchiveMinutes: 0,
       },
       proxy: {
         sandboxName: "opencode-proxy-shared",
@@ -83,6 +85,13 @@ function stubConfig(): DaytonaPluginConfig {
       secrets: [],
       git: {},
       sync: { extraIgnore: [], forceSync: [] },
+      worktree: {
+        syncMode: "continuous",
+        syncIntervalMs: 5000,
+        seedGit: "auto",
+        autoPullOnRemove: true,
+        removeOnWorkspaceRemove: false,
+      },
     },
   };
 }

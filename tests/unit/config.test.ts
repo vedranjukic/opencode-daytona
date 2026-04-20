@@ -108,4 +108,59 @@ describe("config", () => {
     });
     expect(cfg.daytona.git.githubToken).toBe("ghp_explicit");
   });
+
+  it("defaults daytona.worktree.seedGit to 'auto'", () => {
+    const cfg = loadConfig({ daytona: { api: { key: "k" } } });
+    expect(cfg.daytona.worktree.seedGit).toBe("auto");
+  });
+
+  it("defaults daytona.worktree.syncMode to 'continuous' (only mode that actually syncs during a live session)", () => {
+    const cfg = loadConfig({ daytona: { api: { key: "k" } } });
+    expect(cfg.daytona.worktree.syncMode).toBe("continuous");
+    expect(cfg.daytona.worktree.syncIntervalMs).toBe(5000);
+    expect(cfg.daytona.worktree.autoPullOnRemove).toBe(true);
+  });
+
+  it("defaults workspace autoStopMinutes to 60 and autoArchiveMinutes to 0 (=max)", () => {
+    const cfg = loadConfig({ daytona: { api: { key: "k" } } });
+    expect(cfg.daytona.workspace.autoStopMinutes).toBe(60);
+    expect(cfg.daytona.workspace.autoArchiveMinutes).toBe(0);
+  });
+
+  it("accepts 0 for workspace.autoStopMinutes (never auto-stop)", () => {
+    const cfg = loadConfig({
+      daytona: { api: { key: "k" }, workspace: { autoStopMinutes: 0 } },
+    });
+    expect(cfg.daytona.workspace.autoStopMinutes).toBe(0);
+  });
+
+  it("rejects negative workspace.autoStopMinutes / autoArchiveMinutes", () => {
+    expect(() =>
+      loadConfig({
+        daytona: { api: { key: "k" }, workspace: { autoStopMinutes: -1 } },
+      }),
+    ).toThrow();
+    expect(() =>
+      loadConfig({
+        daytona: { api: { key: "k" }, workspace: { autoArchiveMinutes: -5 } },
+      }),
+    ).toThrow();
+  });
+
+  it("accepts all four daytona.worktree.seedGit values", () => {
+    for (const mode of ["auto", "clone", "bundle", "none"] as const) {
+      const cfg = loadConfig({
+        daytona: { api: { key: "k" }, worktree: { seedGit: mode } },
+      });
+      expect(cfg.daytona.worktree.seedGit).toBe(mode);
+    }
+  });
+
+  it("rejects unknown daytona.worktree.seedGit values", () => {
+    expect(() =>
+      loadConfig({
+        daytona: { api: { key: "k" }, worktree: { seedGit: "bogus" } },
+      }),
+    ).toThrow();
+  });
 });

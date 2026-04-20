@@ -48,10 +48,42 @@ export const DaytonaSectionSchema = z
           .string()
           .regex(/^\//, "workspace.root must be an absolute path")
           .default("/home/daytona/workspace"),
+        /**
+         * Daytona auto-stop interval for the workspace sandbox, in
+         * minutes. After this many minutes of inactivity the sandbox
+         * is stopped (but retained — it can be restarted via
+         * `target()`, which re-signs a fresh preview URL and boots it).
+         *
+         *   - `60` *(default)*: stop after an hour idle. Reasonable
+         *                      balance of cost vs restart friction.
+         *   - `0`:               never auto-stop. Sandbox runs
+         *                        indefinitely; you pay for it until
+         *                        you `remove()` the workspace.
+         *   - `<n>` > 0:         that many minutes.
+         */
+        autoStopMinutes: z.number().int().nonnegative().default(60),
+        /**
+         * Daytona auto-archive interval in minutes. Archived sandboxes
+         * cannot be ssh'd into or started without manual unarchive, so
+         * we default to `0` which Daytona interprets as "maximum
+         * interval allowed on your plan" (7 days on the public tier).
+         * That's as close to "disable archive" as the SDK permits.
+         *
+         *   - `0` *(default)*: max interval (effectively disabled).
+         *   - `<n>` > 0:       archive after N minutes idle. Users who
+         *                      want aggressive cleanup can opt in.
+         *
+         * The Daytona SDK rejects negative values (`must be a
+         * non-negative integer`), so disabling archive entirely isn't
+         * possible — `0` is the least-aggressive option.
+         */
+        autoArchiveMinutes: z.number().int().nonnegative().default(0),
       })
       .default({
         snapshot: "opencode-default:latest",
         root: "/home/daytona/workspace",
+        autoStopMinutes: 60,
+        autoArchiveMinutes: 0,
       }),
     proxy: z
       .object({
@@ -91,6 +123,82 @@ export const DaytonaSectionSchema = z
         forceSync: z.array(z.string()).default([]),
       })
       .default({ extraIgnore: [], forceSync: [] }),
+    worktree: z
+      .object({
+        /**
+         * Override the base dir that holds per-workspace worktrees.
+         * Defaults to opencode's canonical `Global.Path.data/worktree`
+         * location (see `defaultWorktreeRoot` in `./sync/worktree.ts`).
+         */
+        root: z.string().optional(),
+        /**
+         * How sandbox changes flow back to the local worktree.
+         *
+         *   - "continuous" (default): a polling driver ticks every
+         *                   `syncIntervalMs` for the lifetime of the
+         *                   workspace. A dirty-latch prevents overlapping
+         *                   pulls from stacking up behind a slow rsync.
+         *   - "on-demand":  no timer; pulls run only on lifecycle
+         *                   boundaries (session end via
+         *                   `autoPullOnRemove`) and when something calls
+         *                   the adaptor's exported `pullFromSandbox(info)`
+         *                   entrypoint. Opencode has no UI surface for
+         *                   this today, so on-demand is effectively
+         *                   "teardown-only" unless an external tool
+         *                   drives the hook.
+         *
+         * The stock opencode workspace adaptor interface has zero
+         * lifecycle hooks between `create()` and `remove()` — there is
+         * no periodic sync callback it'll invoke for us — so continuous
+         * polling is the only mechanism that keeps the host worktree
+         * in rough parity with the sandbox during a live session.
+         */
+        syncMode: z.enum(["on-demand", "continuous"]).default("continuous"),
+        /**
+         * Interval between ticks in continuous mode. Clamped to a floor
+         * (1000ms) to avoid rsync stampede. Ignored in on-demand mode.
+         */
+        syncIntervalMs: z.number().int().positive().default(5000),
+        /**
+         * How the sandbox gets its in-workspace `.git` at seed time.
+         *
+         *   - "auto"   *(default)*: if origin is set AND `git ls-remote`
+         *              confirms the branch's HEAD sha matches the
+         *              worktree's HEAD, try `sandbox.git.clone(origin)`.
+         *              On probe miss or clone failure, fall through to
+         *              bundle.
+         *   - "clone"  force the clone path. Any failure throws — use
+         *              only when you know origin is reachable from
+         *              the sandbox (typically via the MITM'd PAT).
+         *   - "bundle" force the shallow bundle path. Self-contained —
+         *              works regardless of origin state.
+         *   - "none"   skip git setup entirely. The sandbox ends up
+         *              with plain files and no `.git` at all. Useful
+         *              for debugging / known-throwaway workspaces.
+         */
+        seedGit: z
+          .enum(["auto", "clone", "bundle", "none"])
+          .default("auto"),
+        /**
+         * Run a final reverse-sync right before the sandbox is deleted.
+         * Default true so no agent output is silently lost on workspace
+         * removal. Disable for debugging / throwaway workspaces.
+         */
+        autoPullOnRemove: z.boolean().default(true),
+        /**
+         * Tear down the local worktree + branch when the workspace is
+         * removed. Default false so the user keeps a git-mergeable
+         * staging branch around to `git merge` / `git push` from.
+         */
+        removeOnWorkspaceRemove: z.boolean().default(false),
+      })
+      .default({
+        syncMode: "continuous",
+        syncIntervalMs: 5000,
+        seedGit: "auto",
+        autoPullOnRemove: true,
+        removeOnWorkspaceRemove: false,
+      }),
   })
   .passthrough();
 

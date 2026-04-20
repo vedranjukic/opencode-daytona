@@ -182,7 +182,9 @@ proxy: admin push       → curl PUT /admin/config (real keys + secrets)
 provision workspace sandbox
 workspace: bootstrap    → mkdir + CA cert upload
 workspace: start proxy  → tunnel-client :9339 with SECRET_DOMAINS
-seedCode                → git clone or rsync
+worktree                → git worktree add + overlay dirty
+seedCode                → rsync worktree into sandbox
+pull driver             → attached (on-demand or continuous)
 initWorkspace           → .git/opencode, supervisor start
 target manager          → loopback forwarder bound to 127.0.0.1:<port>
 health poll             → /app → 200

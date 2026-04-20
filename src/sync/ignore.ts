@@ -45,6 +45,11 @@ const BUILT_IN: readonly string[] = [
   // env files — keep .env.example, drop the rest
   ".env",
   ".env.*",
+  // rsync's --partial-dir staging. Resume-on-interrupt artifacts live
+  // in the destination's `.opencode-partial/`; we must never sync them
+  // between host and sandbox or a half-written file in one would end
+  // up clobbering the real file in the other on the next tick.
+  ".opencode-partial/",
 ];
 
 // Always-keep patterns: these re-include a few well-known files that the

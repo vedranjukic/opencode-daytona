@@ -39,6 +39,27 @@ export interface FakeSandboxSnapshot {
   sessionLog: Array<{ session: string; command: string; async?: boolean }>;
   /** Commands executed via `process.executeCommand` (non-session). */
   execLog: string[];
+  /**
+   * Auto-stop / auto-archive intervals the provider was asked to
+   * create this sandbox with. Captured so tests can assert the
+   * adaptor threaded config.workspace.autoStopMinutes through.
+   */
+  createParams: {
+    autoStopInterval?: number;
+    autoArchiveInterval?: number;
+    autoDeleteInterval?: number;
+    snapshot?: string;
+  };
+  /**
+   * Each call to `git.clone`, captured so tests can tell whether the
+   * clone path ran (and what commit/branch was requested).
+   */
+  cloneLog: Array<{
+    url: string;
+    path: string;
+    branch?: string;
+    commit?: string;
+  }>;
   /** Emulated TTL window for signed URLs; URLs signed outside this go 403. */
   signedUrls: Array<{ token: string; expiresAt: number; port: number }>;
   /** Controls injectable faults for tests. */
@@ -50,6 +71,12 @@ export interface FakeSandboxSnapshot {
      */
     expired: boolean;
     signFail: boolean;
+    /**
+     * If set, every `git.clone` call throws. Used by the git-seed
+     * fallback test to force the auto-mode to drop through to the
+     * bundle path.
+     */
+    cloneFails: boolean;
   };
 }
 
@@ -76,8 +103,15 @@ export class FakeSandboxProvider implements SandboxProvider {
       serve,
       sessionLog: [],
       execLog: [],
+      cloneLog: [],
+      createParams: {
+        autoStopInterval: params.autoStopInterval,
+        autoArchiveInterval: params.autoArchiveInterval,
+        autoDeleteInterval: params.autoDeleteInterval,
+        snapshot: params.snapshot,
+      },
       signedUrls: [],
-      faults: { expired: false, signFail: false },
+      faults: { expired: false, signFail: false, cloneFails: false },
     };
     this.sandboxes.set(id, snap);
     return new FakeSandbox(snap, this);
@@ -160,6 +194,11 @@ export class FakeSandbox implements SandboxInstance {
     return this.snap.execLog;
   }
 
+  /** Record of `git.clone` invocations against this sandbox. */
+  get cloneLog(): FakeSandboxSnapshot["cloneLog"] {
+    return this.snap.cloneLog;
+  }
+
   process: SandboxProcess = {
     executeCommand: async (command: string) => {
       this.snap.execLog.push(command);
@@ -205,7 +244,16 @@ export class FakeSandbox implements SandboxInstance {
   };
 
   git: SandboxGit = {
-    clone: async (url: string, path: string, branch?: string) => {
+    clone: async (
+      url: string,
+      path: string,
+      branch?: string,
+      commit?: string,
+    ) => {
+      this.snap.cloneLog.push({ url, path, branch, commit });
+      if (this.snap.faults.cloneFails) {
+        throw new Error("fake clone failure");
+      }
       this.snap.files.set(
         `${path}/.git/cloned-from`,
         Buffer.from(`${url}\n${branch ?? ""}`),

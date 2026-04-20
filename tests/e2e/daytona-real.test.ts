@@ -47,7 +47,15 @@ describeIf("real Daytona e2e", () => {
         },
         providers: {},
         secrets: [],
+        git: {},
         sync: { extraIgnore: [], forceSync: [] },
+        worktree: {
+          syncMode: "on-demand",
+          syncIntervalMs: 5000,
+        seedGit: "auto",
+          autoPullOnRemove: true,
+          removeOnWorkspaceRemove: false,
+        },
       },
     };
     provider = new DaytonaSandboxProvider({ apiKey: config.daytona.api.key, apiUrl: config.daytona.api.url });
