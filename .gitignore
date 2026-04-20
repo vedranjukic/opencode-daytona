@@ -8,6 +8,12 @@ coverage/
 .vitest-cache/
 *.log
 
+# rsync --partial-dir staging dir used by the sync layer. Never
+# something anyone wants checked in — if this repo ever becomes the
+# destination of a daytona pull/push (e.g. dev-testing the plugin
+# against itself), half-written files would land here.
+.opencode-partial/
+
 # Rust build artifacts — the release musl binaries land in ./bin/ and
 # are committed separately so they ship with the npm package.
 rust-proxy/target/
