@@ -19,7 +19,8 @@
 
 import type { WorkspaceAdaptor, WorkspaceInfo } from "@opencode-ai/plugin";
 import { Buffer } from "node:buffer";
-import type { DaytonaPluginConfig, Secret } from "./config.js";
+import type { DaytonaPluginConfig } from "./config.js";
+import { buildWorkspaceEnv, defaultWorkspaceName } from "./env.js";
 import type { SandboxInstance, SandboxProvider } from "./providers/types.js";
 import { ProxyManager, type ProxyEndpoints } from "./proxy/manager.js";
 import {
@@ -950,60 +951,22 @@ export interface BuildEnvParams {
   localProxyPort?: number;
 }
 
+/**
+ * Build the env-var map injected into a Daytona workspace sandbox.
+ * Thin wrapper over `buildWorkspaceEnv` — HTTPS_PROXY targets the
+ * in-sandbox tunnel-client on 127.0.0.1:<port>, LLM provider URLs
+ * target the shared proxy sandbox's signed preview URL.
+ */
 export function buildSandboxEnv(p: BuildEnvParams): Record<string, string> {
-  const llmBase = p.proxy.llmProxyUrl.replace(/\/$/, "");
   const localProxyPort = p.localProxyPort ?? TUNNEL_CLIENT_PORT;
-  const localProxyUrl = `http://127.0.0.1:${localProxyPort}`;
-  const env: Record<string, string> = {
-    OPENCODE_EXPERIMENTAL_WORKSPACES: "true",
-    OPENCODE_WORKSPACE_ID: p.workspaceId,
-    // All HTTPS from the workspace goes through the local Rust proxy.
-    // It filters by secret-domain: hits on `secrets[].domain` are
-    // tunneled to the shared proxy (where real secrets get injected);
-    // everything else bypasses direct to the internet.
-    HTTPS_PROXY: localProxyUrl,
-    HTTP_PROXY: localProxyUrl,
-    NO_PROXY: "localhost,127.0.0.1,0.0.0.0,::1",
-    NODE_EXTRA_CA_CERTS: p.proxy.caCertPath,
-  };
-
-  // LLM provider routing: anthropic/openai SDKs send their API key as
-  // the placeholder value; the SHARED proxy's `/llm-proxy/*` route
-  // checks it matches `PROXY_AUTH_TOKEN` (our adminToken) and then
-  // swaps in the real key server-side.
-  //
-  // The `/v1` suffix is mandatory: opencode's providers use the AI SDK
-  // (`@ai-sdk/anthropic`, `@ai-sdk/openai`) which hits the baseURL with
-  // relative paths like `/messages` and `/chat/completions` — i.e. the
-  // baseURL *must* already include the API version segment. Without it,
-  // the rust proxy would forward `/messages` to `api.anthropic.com`
-  // which 404s on Cloudflare ("404 page not found").
-  if (p.config.providers.anthropic) {
-    env.ANTHROPIC_BASE_URL = `${llmBase}/llm-proxy/anthropic/v1`;
-    env.ANTHROPIC_API_KEY = p.proxy.adminToken;
-  }
-  if (p.config.providers.openai) {
-    env.OPENAI_BASE_URL = `${llmBase}/llm-proxy/openai/v1`;
-    env.OPENAI_API_KEY = p.proxy.adminToken;
-  }
-
-  // Placeholders for configured secrets so SDKs can initialize. The real
-  // values never leave the shared proxy sandbox — the MITM layer injects
-  // them into outbound requests at TLS-termination time.
-  for (const secret of p.config.secrets) {
-    if (!(secret.name in env)) env[secret.name] = placeholderSecret(secret);
-  }
-
-  return env;
-}
-
-function placeholderSecret(secret: Secret): string {
-  return `opencode-daytona-placeholder-${secret.name}`;
-}
-
-function defaultWorkspaceName(id: string, branch: string | null): string {
-  const tail = id.split("-").slice(-1)[0]?.slice(0, 6) ?? "wk";
-  return branch ? `${branch}-${tail}` : `workspace-${tail}`;
+  return buildWorkspaceEnv({
+    workspaceId: p.workspaceId,
+    config: p.config,
+    httpProxyUrl: `http://127.0.0.1:${localProxyPort}`,
+    llmProxyBaseUrl: p.proxy.llmProxyUrl,
+    adminToken: p.proxy.adminToken,
+    caCertPath: p.proxy.caCertPath,
+  });
 }
 
 /**

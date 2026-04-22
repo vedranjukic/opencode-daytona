@@ -1,9 +1,17 @@
 /**
  * opencode-daytona — OpenCode experimental_workspace plugin.
  *
- * Registers a "daytona" workspace type whose `create` provisions a Daytona
- * sandbox, seeds it with the user's code, runs `opencode serve`, and routes
- * the local OpenCode client to that sandbox over a stable loopback URL.
+ * Registers up to two workspace types from the same plugin module:
+ *
+ *   - "daytona" *(always)*: provisions a Daytona sandbox, seeds it
+ *     with the user's code, runs `opencode serve`, and routes the
+ *     local OpenCode client to that sandbox over a stable loopback
+ *     URL.
+ *   - "container" *(when `container` section present in config)*:
+ *     spins up a local container (Docker or Apple Container —
+ *     selected by `container.runtime`), bind-mounts the user's
+ *     worktree, and routes LLM/secrets through a host-side
+ *     rust-proxy daemon.
  *
  * See README.md for the opencode.jsonc configuration schema.
  */
@@ -29,15 +37,43 @@ const plugin: Plugin = async (input, options) => {
   const raw = resolveConfigInput(options);
   const cfg: DaytonaPluginConfig = raw ? loadConfig(raw) : stubConfig();
 
-  const provider = new DaytonaSandboxProvider({
+  const cwd = input.directory ?? process.cwd();
+
+  // Daytona is always registered so the plugin shows up in opencode's
+  // UI even before the user has configured an API key. The stub config
+  // fails loudly at `create()` time; `configure` / `target` still work
+  // for introspection.
+  const daytonaProvider = new DaytonaSandboxProvider({
     apiKey: cfg.daytona.api.key,
     apiUrl: cfg.daytona.api.url,
   });
+  const daytonaAdaptor = createDaytonaAdaptor({
+    config: cfg,
+    provider: daytonaProvider,
+    cwd,
+  });
+  input.experimental_workspace.register("daytona", daytonaAdaptor);
 
-  const cwd = input.directory ?? process.cwd();
-  const adaptor = createDaytonaAdaptor({ config: cfg, provider, cwd });
-
-  input.experimental_workspace.register("daytona", adaptor);
+  // Container (local Docker / Apple Container) — opt-in via config.
+  // Constructing the adaptor asynchronously resolves the runtime and
+  // the host-bridge gateway up-front, so a missing CLI surfaces at
+  // plugin-init time (clean error) rather than on first create().
+  if (cfg.container) {
+    try {
+      const { createContainerAdaptor } = await import("./local/container.js");
+      const containerAdaptor = await createContainerAdaptor({
+        config: cfg,
+        cwd,
+      });
+      input.experimental_workspace.register("container", containerAdaptor);
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.error(
+        `[opencode-daytona] failed to register container workspace type:`,
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
 
   return {};
 };
@@ -54,7 +90,7 @@ export default plugin;
 function resolveConfigInput(options?: unknown): unknown | null {
   if (!options || typeof options !== "object") return null;
   const obj = options as Record<string, unknown>;
-  if ("daytona" in obj) return obj;
+  if ("daytona" in obj || "container" in obj) return obj;
   // Maybe the user passed the contents of `daytona` directly.
   if ("api" in obj || "workspace" in obj) return { daytona: obj };
   return null;

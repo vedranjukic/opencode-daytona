@@ -15,6 +15,8 @@
     "dist",
     "bin/opencode-daytona-proxy-linux-amd64",
     "bin/opencode-daytona-proxy-linux-arm64",
+    "bin/opencode-daytona-proxy-darwin-amd64",
+    "bin/opencode-daytona-proxy-darwin-arm64",
     "README.md",
     "LICENSE"
   ],

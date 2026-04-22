@@ -202,9 +202,79 @@ export const DaytonaSectionSchema = z
   })
   .passthrough();
 
-export const DaytonaPluginConfigSchema = z.object({
-  daytona: DaytonaSectionSchema,
+// ── Container section (local Docker / Apple Container) ─────────────
+
+/**
+ * A single host ↔ container bind-mount entry supplied by the user on
+ * top of the default worktree mount. `readOnly` defaults to `false`.
+ */
+export const ContainerMountSchema = z.object({
+  hostPath: z.string().min(1),
+  containerPath: z.string().min(1),
+  readOnly: z.boolean().default(false),
 });
+
+export const ContainerSectionSchema = z
+  .object({
+    /**
+     * Which local container runtime to use.
+     *
+     *   - "auto" *(default)*: prefer the Apple `container` CLI on
+     *                         darwin when available, otherwise
+     *                         fall back to `docker`.
+     *   - "docker":           use the `docker` CLI explicitly.
+     *   - "apple-container":  use the `container` CLI explicitly
+     *                         (macOS 26+ Containerization framework).
+     */
+    runtime: z
+      .enum(["auto", "docker", "apple-container"])
+      .default("auto"),
+    /** Image to run. User-built or pulled ahead of time. */
+    image: z.string().default("opencode/workspace:latest"),
+    /**
+     * Absolute path inside the container where the worktree gets
+     * bind-mounted and `opencode serve` runs.
+     */
+    workspaceRoot: z
+      .string()
+      .regex(/^\//, "container.workspaceRoot must be an absolute path")
+      .default("/workspace"),
+    /**
+     * Host interface to publish the `opencode serve` port on. Loopback
+     * by default so the server is only reachable from the local
+     * machine.
+     */
+    publishHost: z.string().default("127.0.0.1"),
+    /**
+     * Additional bind-mounts beyond the worktree + CA cert mounts
+     * the adaptor sets up automatically. Use for SSH keys, secret
+     * configs, etc. the user wants available inside the container.
+     */
+    extraMounts: z.array(ContainerMountSchema).default([]),
+    /**
+     * Extra environment variables to inject into the container on
+     * top of the adaptor-managed set (HTTPS_PROXY, ANTHROPIC_*, …).
+     * User values win over adaptor defaults if the same key appears
+     * in both.
+     */
+    extraEnv: z.record(z.string()).default({}),
+  });
+
+export type ContainerSection = z.infer<typeof ContainerSectionSchema>;
+export type ContainerMount = z.infer<typeof ContainerMountSchema>;
+
+export const DaytonaPluginConfigSchema = z
+  .object({
+    daytona: DaytonaSectionSchema,
+    /**
+     * Optional `container` workspace type. Absent from the parsed
+     * config entirely when the user hasn't declared it, so the
+     * plugin-registration code can gate on `cfg.container` without
+     * booting a local daemon by accident.
+     */
+    container: ContainerSectionSchema.optional(),
+  })
+  .passthrough();
 
 export type DaytonaPluginConfig = z.infer<typeof DaytonaPluginConfigSchema>;
 export type Secret = z.infer<typeof SecretSchema>;

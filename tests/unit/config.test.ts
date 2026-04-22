@@ -163,4 +163,51 @@ describe("config", () => {
       }),
     ).toThrow();
   });
+
+  it("leaves config.container undefined when omitted (no implicit container runtime)", () => {
+    const cfg = loadConfig({ daytona: { api: { key: "k" } } });
+    expect(cfg.container).toBeUndefined();
+  });
+
+  it("parses a minimal container section and applies field defaults", () => {
+    const cfg = loadConfig({
+      daytona: { api: { key: "k" } },
+      container: {},
+    });
+    expect(cfg.container).toBeDefined();
+    expect(cfg.container!.runtime).toBe("auto");
+    expect(cfg.container!.image).toBe("opencode/workspace:latest");
+    expect(cfg.container!.workspaceRoot).toBe("/workspace");
+    expect(cfg.container!.publishHost).toBe("127.0.0.1");
+    expect(cfg.container!.extraMounts).toEqual([]);
+    expect(cfg.container!.extraEnv).toEqual({});
+  });
+
+  it("rejects a relative container.workspaceRoot", () => {
+    expect(() =>
+      loadConfig({
+        daytona: { api: { key: "k" } },
+        container: { workspaceRoot: "relative/path" },
+      }),
+    ).toThrow();
+  });
+
+  it("rejects unknown container.runtime values", () => {
+    expect(() =>
+      loadConfig({
+        daytona: { api: { key: "k" } },
+        container: { runtime: "podman" },
+      }),
+    ).toThrow();
+  });
+
+  it("accepts all three container.runtime values", () => {
+    for (const runtime of ["auto", "docker", "apple-container"] as const) {
+      const cfg = loadConfig({
+        daytona: { api: { key: "k" } },
+        container: { runtime },
+      });
+      expect(cfg.container!.runtime).toBe(runtime);
+    }
+  });
 });

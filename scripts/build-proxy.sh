@@ -1,13 +1,28 @@
 #!/usr/bin/env bash
-# Build the Rust proxy binary for both linux-amd64 and linux-arm64 (musl),
-# then stage them under ./bin for the npm package to ship.
+# Build the Rust proxy binary for linux (musl) AND darwin, then stage
+# them under ./bin for the npm package to ship.
+#
+# Linux targets (musl, used inside Daytona sandboxes + Docker / Apple
+# Container workspaces):
+#   - x86_64-unknown-linux-musl
+#   - aarch64-unknown-linux-musl
+#
+# Darwin targets (used by the host-side LocalProxyDaemon for the
+# `container` workspace type):
+#   - x86_64-apple-darwin
+#   - aarch64-apple-darwin
 #
 # Prereqs on macOS hosts:
 #   brew tap messense/macos-cross-toolchains
 #   brew install \
 #     messense/macos-cross-toolchains/x86_64-unknown-linux-musl \
 #     messense/macos-cross-toolchains/aarch64-unknown-linux-musl
-#   rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+#   rustup target add \
+#     x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+#     x86_64-apple-darwin aarch64-apple-darwin
+#
+# Darwin targets can only be built ON darwin hosts — skipped
+# automatically when run from Linux CI.
 #
 # On Linux hosts the system ar + a musl gcc are sufficient; see
 # rust-proxy/.cargo/config.toml for the toolchain aliases.
@@ -32,7 +47,17 @@ build_target() {
   echo "wrote ${dst}"
 }
 
-build_target x86_64-unknown-linux-musl  opencode-daytona-proxy-linux-amd64
-build_target aarch64-unknown-linux-musl opencode-daytona-proxy-linux-arm64
+# Linux builds always run.
+build_target x86_64-unknown-linux-musl   opencode-daytona-proxy-linux-amd64
+build_target aarch64-unknown-linux-musl  opencode-daytona-proxy-linux-arm64
 
-ls -la "$BIN_DIR"/opencode-daytona-proxy-linux-*
+# Darwin builds only run on darwin hosts — cross-compiling darwin from
+# linux requires Apple SDKs we can't ship.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  build_target x86_64-apple-darwin       opencode-daytona-proxy-darwin-amd64
+  build_target aarch64-apple-darwin      opencode-daytona-proxy-darwin-arm64
+else
+  echo "skipping darwin builds (not running on macOS)"
+fi
+
+ls -la "$BIN_DIR"/opencode-daytona-proxy-*
